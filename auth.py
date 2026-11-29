@@ -141,6 +141,18 @@ PERMISSIONS = {
     # or bills).
     "view_staff": {"Admin", "Doctor", "Receptionist"},
     "manage_staff": {"Admin"},
+    # Step 17 (Medical Records): viewing a patient's history is
+    # every role (a Doctor only ever sees their OWN patients'
+    # history — the fine rule lives in Hospital.patient_history);
+    # adding and editing clinical entries is Admin + Doctor (a
+    # Doctor only for their own patients, under their own doctor —
+    # the fine rule lives in Hospital.add_medical_record /
+    # Hospital.update_medical_record); deleting an entry is Admin
+    # only. A Receptionist never adds, edits or deletes clinical
+    # records.
+    "view_medical_records": {"Admin", "Doctor", "Receptionist"},
+    "manage_medical_records": {"Admin", "Doctor"},
+    "delete_medical_record": {"Admin"},
     "view_lab": {"Admin", "Doctor", "Receptionist"},
 }
 

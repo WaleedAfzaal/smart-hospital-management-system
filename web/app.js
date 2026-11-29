@@ -9,6 +9,9 @@ let dashData = null; /* latest GET /api/dashboard payload */
 let chartMode = "year"; /* "year" (Jan–Dec) or "last12" (rolling 12 months) */
 let sortField = "id";
 let currentUser = null;
+/* Step 17: a patient picked from a patient card to open straight
+   into the Medical Records view (cleared once the view reads it). */
+let pendingRecordsPatientId = null;
 
 /* Step 2 (Login): which tile each role may use. The server enforces
    the same rules — this only hides what you cannot click. */
@@ -69,6 +72,18 @@ const OP_PERMS = {
      the Step 13 discharge flow. The server enforces it; the forms
      just hide those buttons. */
   "opd-ipd": ["Admin", "Doctor", "Receptionist"],
+  /* Step 16 (Staff Management): every role may open it — a Doctor
+     or Receptionist only views; adding, editing and deleting is
+     Admin only. (This entry was missing in Step 16, which made the
+     sidebar item show "Not allowed" for every role — fixed in
+     Step 17.) */
+  "staff": ["Admin", "Doctor", "Receptionist"],
+  /* Step 17 (Medical Records): every role may open it — a Doctor
+     linked to one doctor only sees their own patients' history.
+     Adding and editing clinical entries is Admin/Doctor, deleting
+     is Admin only. The server enforces it; the forms just hide
+     those buttons. */
+  "records": ["Admin", "Doctor", "Receptionist"],
 };
 
 function canUse(op) {
@@ -279,6 +294,8 @@ const OPS = {
   "billing": ["Billing", "Bills from appointments + extra charges"],
   "reports": ["Reports & Analytics", "Daily, weekly, monthly — appointments, doctors, departments, revenue"],
   "lab": ["Laboratory", "Lab test catalogue, orders, sample collection and results"],
+  "staff": ["Staff Management", "Non-doctor staff — roles, shifts, departments and status"],
+  "records": ["Medical Records", "One patient's full history timeline + the doctor's clinical entries"],
   "schedule": ["Schedule", "Appointments by date — today or any day"],
   "all-appointments": ["All Appointments", "Search, filter, sort and export every appointment"],
   "availability": ["Doctor Availability", "Working days, hours, breaks, slots and leave per doctor"],
@@ -314,6 +331,7 @@ const OP_NAV = {
   "settings": "settings", "change-password": "settings",
   "users": "settings", "dashboard": "dashboard",
   "notifications": "notifications", "lab": "lab",
+  "staff": "staff", "records": "records",
 };
 function setActiveNav(key) {
   document.querySelectorAll("#side-nav .nav-item, #side-nav .nav-sub").forEach((el) => {
@@ -361,6 +379,7 @@ function openOp(op) {
     "lab": renderLab,
     "opd-ipd": renderOpdIpd,
     "staff": renderStaff,
+    "records": renderRecords,
   })[op]();
 }
 
@@ -401,8 +420,7 @@ const NAV = [
   { key: "pharmacy", label: "Pharmacy Management", icon: "pill", op: "pharmacy" },
   { key: "billing", label: "Billing & Payments", icon: "bill", op: "billing" },
   { key: "staff", label: "Staff Management", icon: "staff", op: "staff" },
-  { key: "records", label: "Medical Records", icon: "record", soon: true,
-    note: "Medical Records is part of the plan and comes in a later step. A patient's notes already live on their patient card — use Find Patient under Patient Management to read them." },
+  { key: "records", label: "Medical Records", icon: "record", op: "records" },
   { key: "reports", label: "Reports & Analytics", icon: "chart", op: "reports" },
   { key: "settings", label: "Settings", icon: "gear", view: "settings" },
 ];
@@ -578,6 +596,7 @@ function patientCard(p) {
       <button type="button" class="btn btn-ghost" data-prescriptions-patient="${p.id}">Prescriptions</button>
       <button type="button" class="btn btn-ghost" data-lab-patient="${p.id}">Lab Tests</button>
       <button type="button" class="btn btn-ghost" data-opd-patient="${p.id}">OPD / IPD</button>
+      <button type="button" class="btn btn-ghost" data-records-patient="${p.id}">Medical Record</button>
     </div>
     <div data-discharge-slot="${p.id}"></div>
     <div data-edit-slot="${p.id}"></div>
@@ -706,6 +725,15 @@ function wirePatientCard(container, p) {
       if (slot.dataset.open === "1") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
       slot.dataset.open = "1";
       await renderOpdIpdSection(slot, p);
+    });
+  }
+  /* Step 17: Medical Record button — opens this patient's full
+     history timeline in the Medical Records view. */
+  const recBtn = container.querySelector(`[data-records-patient="${p.id}"]`);
+  if (recBtn) {
+    recBtn.addEventListener("click", () => {
+      pendingRecordsPatientId = p.id;
+      openOp("records");
     });
   }
   /* Step 13: discharge history — the latest discharge (if any) under
@@ -1698,6 +1726,192 @@ async function renderStaff() {
     }
   };
   loadStaff();
+}
+
+/* Step 17: the full Medical Records view — one patient's complete
+   history timeline (newest first) plus the doctor's clinical
+   record entries. The sidebar "Soon" badge for Medical Records is
+   gone: this is the LAST "Soon" module, so no sidebar item
+   carries "Soon" any more. Pick a patient by ID or by name (or
+   arrive here from a patient card's Medical Record button), then
+   the timeline shows every appointment, OPD visit, IPD admission,
+   lab order + result, prescription, discharge, bill, note and
+   clinical entry. Adding and editing entries is Admin/Doctor;
+   deleting an entry is Admin only; a Doctor only ever sees their
+   own patients' history (the server enforces it). The Print
+   button prints the patient's record cleanly — the picker and the
+   add form are marked no-print. */
+async function renderRecords() {
+  const canWrite = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const canDelete = currentUser && currentUser.role === "Admin";
+  const TYPES = ["Consultation", "Diagnosis", "Lab Review",
+                 "Prescription Note", "Follow-up", "Procedure", "Other"];
+  const KIND_LABELS = {
+    appointment: "Appointment", opd_visit: "OPD Visit",
+    ipd_admission: "IPD Admission", lab_order: "Lab Order",
+    prescription: "Prescription", discharge: "Discharge",
+    bill: "Bill", note: "Note", medical_record: "Medical Record",
+  };
+  const KIND_ORDER = ["appointment", "opd_visit", "ipd_admission",
+                      "lab_order", "prescription", "discharge",
+                      "bill", "note", "medical_record"];
+  const docs = state ? state.doctors : [];
+  body.innerHTML = `
+    <div id="records-picker" class="no-print">
+      <form id="f-rec-find" class="form-grid">
+        <div class="field"><label>Patient ID</label>
+          <input type="number" name="id" min="1" placeholder="e.g. 101" required></div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Open by ID</button></div>
+      </form>
+      <form id="f-rec-name" class="form-grid" style="margin-top:14px">
+        <div class="field"><label>Search by Name</label>
+          <input type="text" name="name" placeholder="e.g. Ahmed (part of the name is enough)" required></div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Search by Name</button></div>
+      </form>
+      <div id="rec-pick-result" style="margin-top:14px"></div>
+    </div>
+    <div id="records-timeline"></div>`;
+  const loadHistory = async (pid) => {
+    const box = document.getElementById("records-timeline");
+    if (!box) return;
+    box.innerHTML = `<p class="muted">Loading medical record…</p>`;
+    const res = await api(`/api/patients/${pid}/history`);
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const p = res.patient || {};
+    const items = res.history || [];
+    const summary = res.summary || {};
+    box.innerHTML = `
+      <div class="card" style="margin-top:12px">
+        <h3>${esc(p.name || "")} <span class="muted">#${pid}</span></h3>
+        <p>Age: <b>${p.age ?? "—"}</b> &nbsp;•&nbsp; Problem: <b>${esc(p.problem || "")}</b>
+          ${p.father_name ? ` &nbsp;•&nbsp; Father: <b>${esc(p.father_name)}</b>` : ""}${p.phone ? ` &nbsp;•&nbsp; Phone: <b>${esc(p.phone)}</b>` : ""}${p.gender ? ` &nbsp;•&nbsp; Gender: <b>${esc(p.gender)}</b>` : ""}</p>
+        <p class="muted">${KIND_ORDER.filter((k) => summary[k]).map((k) => `${KIND_LABELS[k]}: ${summary[k]}`).join(" · ") || "No history yet."}</p>
+        <div class="btn-row no-print">
+          <button type="button" class="btn btn-ghost" id="rec-print">Print</button>
+        </div>
+      </div>
+      ${items.length ? `<ul class="q-list" style="margin-top:12px">${items.map((it) => `
+        <li>
+          <b>[${esc(it.date || "No date")}${it.time ? ` ${esc(it.time)}` : ""}] ${esc(KIND_LABELS[it.kind] || it.kind)}</b>: ${esc(it.title)}${it.doctor ? ` — ${esc(it.doctor)}` : ""}
+          ${it.details ? `<br><span class="muted">${esc(it.details)}</span>` : ""}
+          ${it.kind === "medical_record" && (canWrite || canDelete) ? `<div class="btn-row" style="margin-top:6px">
+            ${canWrite ? `<button type="button" class="btn btn-ghost no-print" data-rec-edit="${it.ref_id}">Edit</button>` : ""}
+            ${canDelete ? `<button type="button" class="btn btn-danger no-print" data-rec-del="${it.ref_id}" data-rec-title="${esc(it.title)}">Delete</button>` : ""}
+          </div>` : ""}
+        </li>`).join("")}</ul>` : `<p class="muted">No history for this patient yet.</p>`}
+      ${canWrite ? `
+      <form class="form-grid no-print" id="f-rec-add" style="margin-top:12px">
+        <h3>Add Medical Record Entry</h3>
+        <div class="field-row">
+          <div class="field"><label>Doctor</label>
+            <select name="doctor_id">
+              ${docs.map((d) => `<option value="${d.id}"${currentUser && currentUser.doctor_id === d.id ? " selected" : ""}>${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
+            </select></div>
+          <div class="field"><label>Date (blank = today)</label>
+            <input type="date" name="date"></div>
+        </div>
+        <div class="field"><label>Type</label>
+          <select name="record_type">
+            ${TYPES.map((t) => `<option>${t}</option>`).join("")}
+          </select></div>
+        <div class="field"><label>Title</label>
+          <input type="text" name="title" placeholder="e.g. Diagnosis: Type 2 Diabetes" required></div>
+        <div class="field"><label>Details</label>
+          <input type="text" name="details" placeholder="e.g. Symptoms, findings, treatment plan…" required></div>
+        <div class="field-row">
+          <div class="field"><label>Appointment ID (optional)</label>
+            <input type="text" name="apt_id" placeholder="e.g. APT-0001"></div>
+          <div class="field"><label>OPD visit ID (optional)</label>
+            <input type="number" name="opd_visit_id" min="1" placeholder="e.g. 1"></div>
+        </div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Add Entry</button></div>
+      </form>` : ""}`;
+    document.getElementById("rec-print").addEventListener("click", () => window.print());
+    box.querySelectorAll("[data-rec-del]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        if (!confirm(`Delete medical record #${b.dataset.recDel} (${b.dataset.recTitle})?\n\nOnly that entry goes away — the patient, appointments, lab orders and prescriptions are never touched.`)) return;
+        const r = await api(`/api/medical-records/${b.dataset.recDel}`, "DELETE");
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadHistory(pid);
+      });
+    });
+    box.querySelectorAll("[data-rec-edit]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const recordType = prompt(`New type — ${TYPES.join(" / ")} (blank keeps it):`, "");
+        if (recordType === null) return;
+        const title = prompt("New title (blank keeps it):", "");
+        if (title === null) return;
+        const details = prompt("New details (blank keeps it):", "");
+        if (details === null) return;
+        const body = {};
+        if (recordType.trim()) body.record_type = recordType.trim();
+        if (title.trim()) body.title = title.trim();
+        if (details.trim()) body.details = details.trim();
+        if (!Object.keys(body).length) { toast("Nothing to change.", true); return; }
+        const r = await api(`/api/medical-records/${b.dataset.recEdit}`, "POST", body);
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadHistory(pid);
+      });
+    });
+    const form = box.querySelector("#f-rec-add");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const opdRaw = (f.get("opd_visit_id") || "").trim();
+        const r = await api(`/api/patients/${pid}/medical-records`, "POST", {
+          doctor_id: f.get("doctor_id"),
+          record_type: f.get("record_type"),
+          title: f.get("title"),
+          details: f.get("details"),
+          date: (f.get("date") || "").trim() || null,
+          apt_id: (f.get("apt_id") || "").trim() || null,
+          opd_visit_id: opdRaw ? Number(opdRaw) : null,
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadHistory(pid);
+      });
+    }
+  };
+  document.getElementById("f-rec-find").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = Number(new FormData(e.target).get("id"));
+    const slot = document.getElementById("rec-pick-result");
+    const res = await api(`/api/patients/${id}`);
+    if (!res.ok) {
+      slot.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    slot.innerHTML = "";
+    loadHistory(id);
+  });
+  document.getElementById("f-rec-name").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = new FormData(e.target).get("name");
+    const slot = document.getElementById("rec-pick-result");
+    const res = await api(`/api/patients?name=${encodeURIComponent(name)}`);
+    if (!res.ok) {
+      slot.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    if (!res.patients.length) {
+      slot.innerHTML = `<div class="msg">No patient found with that name.</div>`;
+      return;
+    }
+    slot.innerHTML = `<p class="muted">${res.patients.length} patient(s) found:</p>`
+      + res.patients.map((p) => `<p><button type="button" class="btn btn-ghost" data-rec-open="${p.id}">${esc(p.name)} (#${p.id})</button></p>`).join("");
+    slot.querySelectorAll("[data-rec-open]").forEach((b) => {
+      b.addEventListener("click", () => loadHistory(Number(b.dataset.recOpen)));
+    });
+  });
+  if (pendingRecordsPatientId) {
+    const pid = pendingRecordsPatientId;
+    pendingRecordsPatientId = null;
+    loadHistory(pid);
+  }
 }
 
 function renderFindPatient(msg = "", ok = true) {

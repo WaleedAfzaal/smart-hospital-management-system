@@ -413,16 +413,49 @@ longer counts as active staff.
   filter staff, edit staff, change status, delete staff with a YES
   confirmation, staff summary).
 - **Dashboard:** the sidebar **Staff Management** view (the "Soon"
-  badge is gone — only Medical Records is still "Soon") — the staff
-  list with search (name or notes) and filters (role, shift, status,
-  department), an add form, and Edit / Status / Delete buttons, plus
-  a summary (total, active, on leave, left, per-role counts).
-  Adding, editing and deleting is Admin only; Doctors and
-  Receptionists only view. Deleting a staff member removes only that
-  record — patients, doctors, appointments and bills are never
-  touched. **Reports & Analytics** shows the staff figures (total /
-  active / on leave / left + per-role counts) — the CSV and PDF
-  exports carry the same staff block.
+  badge is gone — since Step 17 no sidebar item carries "Soon" at
+  all) — the staff list with search (name or notes) and filters
+  (role, shift, status, department), an add form, and Edit / Status
+  / Delete buttons, plus a summary (total, active, on leave, left,
+  per-role counts). Adding, editing and deleting is Admin only;
+  Doctors and Receptionists only view. Deleting a staff member
+  removes only that record — patients, doctors, appointments and
+  bills are never touched. **Reports & Analytics** shows the staff
+  figures (total / active / on leave / left + per-role counts) —
+  the CSV and PDF exports carry the same staff block.
+
+## Medical Records
+
+One patient's complete history in one place — every appointment,
+OPD visit, IPD admission, lab order + result, prescription,
+discharge, bill and note, in one chronological timeline, newest
+first — plus the doctor's own clinical record entries (diagnosis,
+symptoms, treatment plan) added per patient. The timeline is
+built by aggregating the real data, never duplicated, so it can
+never drift from the records themselves. A clinical entry has a
+date (blank means today), a type (Consultation / Diagnosis / Lab
+Review / Prescription Note / Follow-up / Procedure / Other), a
+title and the details, optionally linked to one appointment (APT
+ID) or one OPD visit.
+
+- **CLI:** menu **31. Medical Records** (show a patient's full
+  history, add / edit / delete a clinical record entry — deleting
+  needs a YES confirmation).
+- **Dashboard:** the sidebar **Medical Records** view — the LAST
+  "Soon" module, so no sidebar item carries "Soon" any more. Pick
+  a patient by ID or by name (or arrive from a patient card's
+  Medical Record button), then the full timeline with kind labels,
+  an Add Entry form, and Edit / Delete buttons on the clinical
+  entries, plus a Print button that prints the patient's record
+  cleanly. Viewing a history is every role (a Doctor only ever
+  sees their own patients' history); adding and editing entries is
+  Admin / Doctor (a Doctor only for their own patients, under
+  their own doctor); deleting an entry is Admin only — a
+  Receptionist never adds, edits or deletes clinical records.
+  Deleting an entry removes only that entry; the patient,
+  appointments, lab orders, prescriptions and everything else are
+  never touched. The patient detail also carries a compact history
+  summary (counts per kind).
 
 ## Quick Start
 

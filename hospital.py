@@ -149,6 +149,7 @@ from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES, OPDIPDStore
 from notifications import Notifications
 from pdf_export import report_pdf
 from staff import STAFF_ROLES, STAFF_SHIFTS, STAFF_STATUSES, StaffStore
+from medical_records import RECORD_TYPES, MedicalRecordStore
 from status_history import StatusHistory
 
 # Step 6: appointment statuses. "Pending" is the default for a new
@@ -581,6 +582,12 @@ class Hospital:
         # file when a db is given, pure in-memory otherwise — see
         # staff.py). Database.save() never touches them.
         self.staff = StaffStore(db_path)
+        # Step 17: clinical record entries live in their own store
+        # (same file when a db is given, pure in-memory otherwise —
+        # see medical_records.py). Database.save() never touches
+        # them. The history timeline itself is NOT stored anywhere —
+        # patient_history() builds it by aggregating the real data.
+        self.records = MedicalRecordStore(db_path)
         if self.db is not None:
             self.db.load(self)
 
@@ -1593,6 +1600,304 @@ class Hospital:
         per-role count. Hospital-wide — never narrowed by doctor
         or department."""
         return self.staff.summary()
+
+    # ------------------------------------------------ Step 17: Medical Records
+    HISTORY_KINDS = ("appointment", "opd_visit", "ipd_admission",
+                     "lab_order", "prescription", "discharge", "bill",
+                     "note", "medical_record")
+
+    def _patient_has_care_with(self, pid, doctor_id):
+        """True when the patient has had care under this doctor: any
+        appointment row, OPD visit, IPD admission or lab order under
+        that doctor. The "own patient" test for a Doctor user in
+        Medical Records — broader than _patient_has_appointment_with,
+        because a patient may only have an OPD visit or a lab order
+        with a doctor and no appointment at all."""
+        doctor_id = str(doctor_id or "").strip().upper()
+        if not doctor_id:
+            return False
+        if self._patient_has_appointment_with(pid, doctor_id):
+            return True
+        if self.opd_ipd.list_visits(patient_id=pid,
+                                    doctor_id=doctor_id):
+            return True
+        if self.opd_ipd.list_admissions(patient_id=pid,
+                                        doctor_id=doctor_id):
+            return True
+        if self.lab.list_orders(patient_id=pid, doctor_id=doctor_id):
+            return True
+        return False
+
+    def add_medical_record(self, pid, doctor_id, record_type, title,
+                           details, apt_id=None, opd_visit_id=None,
+                           date=None, created_by="system", role="Admin",
+                           user_doctor_id=None):
+        """Add a clinical record entry for a patient — the doctor's
+        own notes on the case (diagnosis, symptoms, treatment plan).
+
+        Roles: Admin writes under any doctor; a Doctor only for
+        their OWN patients (care under their linked doctor) and
+        only under that same doctor (a Doctor with no link may
+        write under any doctor); a Receptionist may not write
+        clinical records at all (PermissionError). Raises
+        ValueError for an unknown patient / doctor / appointment /
+        OPD visit, an appointment or visit that belongs to another
+        patient, or a bad type / date / empty title / details.
+        Returns the stored record."""
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        doctor_id = str(doctor_id or "").strip().upper()
+        doc = self.doctors_map.get(doctor_id)
+        if not doc:
+            raise ValueError("Doctor not found.")
+        if apt_id:
+            apt_doc, appt = self.get_appointment_by_id(apt_id)
+            if apt_doc is None or appt is None:
+                raise ValueError("Appointment not found.")
+            if appt["patient_id"] != pid:
+                raise ValueError(
+                    "That appointment belongs to another patient.")
+        if opd_visit_id is not None:
+            visit = self.opd_ipd.get_visit(opd_visit_id)
+            if visit is None:
+                raise ValueError("OPD visit not found.")
+            if visit["patient_id"] != pid:
+                raise ValueError(
+                    "That OPD visit belongs to another patient.")
+        if role == "Doctor":
+            if user_doctor_id is not None \
+                    and user_doctor_id.upper() != doctor_id:
+                raise PermissionError(
+                    "Doctors can only write medical records as their"
+                    " own doctor.")
+            if user_doctor_id is not None and not \
+                    self._patient_has_care_with(pid, doctor_id):
+                raise PermissionError(
+                    "Doctors can only write medical records for their"
+                    " own patients.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot write medical records.")
+        return self.records.add_record(
+            pid, pat["name"], doc["id"], doc["name"], record_type,
+            title, details,
+            apt_id=(str(apt_id).strip() if apt_id else None),
+            opd_visit_id=opd_visit_id, date=date,
+            created_by=created_by)
+
+    def get_medical_record(self, record_id):
+        """One clinical record entry, or None."""
+        return self.records.get_record(record_id)
+
+    def list_medical_records(self, patient_id=None, doctor_id=None,
+                             record_type=None, q=None, role="Admin",
+                             user_doctor_id=None):
+        """Clinical record entries, newest first, optionally
+        filtered by patient / doctor / type / a search string
+        (part of the title or the details).
+
+        A Doctor linked to one doctor only ever sees that doctor's
+        entries, whatever they ask for (the same rule as
+        appointment lists, prescriptions and lab orders). Unknown
+        patients / doctors give an empty list, not an error."""
+        if role == "Doctor" and user_doctor_id is not None:
+            doctor_id = user_doctor_id.upper()
+        if doctor_id is not None:
+            doctor_id = str(doctor_id).strip().upper()
+        return list(reversed(self.records.list_records(
+            patient_id=patient_id, doctor_id=doctor_id,
+            record_type=record_type, q=q)))
+
+    def update_medical_record(self, record_id, role="Admin",
+                              user_doctor_id=None, **fields):
+        """Edit a clinical record entry — only the given fields
+        change; the ID, patient and doctor never change.
+
+        Roles: Admin edits any entry; a Doctor only entries under
+        their OWN linked doctor (a Doctor with no link may edit
+        any); a Receptionist may not edit clinical records at all
+        (PermissionError). Raises ValueError for an unknown record,
+        a linked appointment / OPD visit that belongs to another
+        patient, or a bad value. Returns the updated record."""
+        record = self.records.get_record(record_id)
+        if record is None:
+            raise ValueError("Medical record not found.")
+        if role == "Doctor":
+            if user_doctor_id is not None \
+                    and user_doctor_id.upper() != record["doctor_id"]:
+                raise PermissionError(
+                    "Doctors can only edit their own medical records.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot edit medical records.")
+        if "apt_id" in fields and fields["apt_id"]:
+            apt_doc, appt = self.get_appointment_by_id(fields["apt_id"])
+            if apt_doc is None or appt is None:
+                raise ValueError("Appointment not found.")
+            if appt["patient_id"] != record["patient_id"]:
+                raise ValueError(
+                    "That appointment belongs to another patient.")
+        if "opd_visit_id" in fields \
+                and fields["opd_visit_id"] is not None:
+            visit = self.opd_ipd.get_visit(fields["opd_visit_id"])
+            if visit is None:
+                raise ValueError("OPD visit not found.")
+            if visit["patient_id"] != record["patient_id"]:
+                raise ValueError(
+                    "That OPD visit belongs to another patient.")
+        return self.records.update_record(record_id, **fields)
+
+    def delete_medical_record(self, record_id, role="Admin"):
+        """Delete a clinical record entry — only that entry goes
+        away; it never touches the patient, appointments, lab
+        orders, prescriptions or anything else (the timeline is
+        built from the real data, so it simply stops showing the
+        entry). Admin only (PermissionError otherwise). Returns
+        the deleted record, or None when there is no such record."""
+        if role != "Admin":
+            raise PermissionError(
+                "Only Admin can delete medical records.")
+        return self.records.delete_record(record_id)
+
+    def patient_history(self, pid, role="Admin", user_doctor_id=None):
+        """One patient's complete history as a single timeline,
+        NEWEST first — every appointment, OPD visit, IPD admission,
+        lab order + result, prescription, discharge, bill, note and
+        clinical record entry.
+
+        The timeline is built by AGGREGATING the data that already
+        exists — nothing is duplicated or stored separately, so it
+        can never drift from the real records. Each item carries:
+        date, time ("" when none), kind, title, details, doctor
+        ("" when none) and ref_id (the source record's id, or the
+        APT ID for appointments). Notes carry no date of their own,
+        so they sit on the patient's registration date. Rows with
+        no date at all sort oldest.
+
+        Raises ValueError if the patient does not exist, and
+        PermissionError when a Doctor linked to one doctor asks for
+        a patient who has had no care under that doctor."""
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        if role == "Doctor" and user_doctor_id is not None and not \
+                self._patient_has_care_with(pid, user_doctor_id):
+            raise PermissionError(
+                "Doctors can only view their own patients' medical"
+                " records.")
+        items = []
+        seq = [0]
+
+        def _add(date, time, kind, title, details, doctor="",
+                 ref_id=None):
+            seq[0] += 1
+            items.append({
+                "date": date or "", "time": time or "", "kind": kind,
+                "title": title, "details": details,
+                "doctor": doctor or "", "ref_id": ref_id,
+                "_seq": seq[0],
+            })
+
+        for a in self.all_appointments():
+            if a["patient_id"] != pid:
+                continue
+            date = a["appt_date"] or a["booked_date"] or ""
+            details = f"{a['appt_type']} — {a['status']}"
+            if a["reason"]:
+                details += f" — {a['reason']}"
+            _add(date, a["appt_time"], "appointment",
+                 f"Appointment — {a['doctor_name']} ({a['token']})",
+                 details, doctor=a["doctor_name"], ref_id=a["apt_id"])
+        for v in self.opd_ipd.list_visits(patient_id=pid):
+            details = f"{v['reason']} — {v['status']}" \
+                      f" (Fee: Rs {v['fee']})"
+            if v["bill_id"]:
+                details += f" — Bill #{v['bill_id']}"
+            _add(v["date"], v["time"], "opd_visit",
+                 f"OPD Visit — {v['doctor_name']}", details,
+                 doctor=v["doctor_name"], ref_id=v["id"])
+        for adm in self.opd_ipd.list_admissions(patient_id=pid):
+            details = f"{adm['reason']} — {adm['status']}"
+            if adm["discharged_at"]:
+                details += f" — Discharged {adm['discharged_at'][:10]}"
+            _add(adm["admission_date"], None, "ipd_admission",
+                 f"IPD Admission — {adm['ward']} Ward,"
+                 f" Bed {adm['bed_no']}", details,
+                 doctor=adm["doctor_name"], ref_id=adm["id"])
+        for o in self.lab.list_orders(patient_id=pid):
+            if o["status"] == "Completed":
+                result = f"Result: {o['result_value']}"
+                if o["result_unit"]:
+                    result += f" {o['result_unit']}"
+                if o["flag"]:
+                    result += f" ({o['flag']})"
+            elif o["status"] == "Cancelled":
+                result = "Cancelled"
+            elif o["status"] == "Sample Collected":
+                result = "Sample Collected — waiting for result"
+            else:
+                result = "Ordered — waiting for sample"
+            if o["price"]:
+                result += f" — Rs {o['price']}"
+            _add(o["date"], None, "lab_order",
+                 f"Lab: {o['test_name']}", result,
+                 doctor=o["doctor_name"], ref_id=o["id"])
+        for rx in self.discharge.list_prescriptions(patient_id=pid):
+            meds = "; ".join(
+                f"{i['medicine']} {i['dose']} ({i['timing']},"
+                f" {i['duration']})" for i in rx["items"])
+            _add(rx["date"], None, "prescription",
+                 f"Prescription — {rx['doctor_name']}",
+                 f"{meds} — {rx['status']}",
+                 doctor=rx["doctor_name"], ref_id=rx["id"])
+        for d in self.discharge.discharge_history(pid):
+            details = ""
+            if d["bed_no"]:
+                details += f"Bed {d['bed_no']} freed — "
+            details += d["reason"] or "Discharged"
+            if d["notes"]:
+                details += f" — {d['notes']}"
+            _add(d["discharged_at"][:10], d["discharged_at"][11:16],
+                 "discharge", "Discharge", details, ref_id=d["id"])
+        for b in self.billing.list_bills(patient_id=pid):
+            _add(b["date"], None, "bill",
+                 f"Bill #{b['id']} — Rs {b['total']} ({b['status']})",
+                 f"Token {b['token']} — {b['doctor_name']}",
+                 doctor=b["doctor_name"], ref_id=b["id"])
+        node = pat["notes"].head
+        while node is not None:
+            _add(pat.get("registered") or "", None, "note", "Note",
+                 node.val)
+            node = node.next
+        for r in self.records.list_records(patient_id=pid):
+            details = r["details"]
+            if r["apt_id"]:
+                details += f" (Appointment {r['apt_id']})"
+            _add(r["date"], None, "medical_record",
+                 f"{r['record_type']}: {r['title']}", details,
+                 doctor=r["doctor_name"], ref_id=r["id"])
+        items.sort(key=lambda it: (it["date"] or "0000-00-00",
+                                   it["time"] or "99:99", it["_seq"]),
+                   reverse=True)
+        for it in items:
+            del it["_seq"]
+        return items
+
+    def history_summary(self, pid, role="Admin", user_doctor_id=None):
+        """Compact counts per kind for the patient detail payload —
+        how many appointments, OPD visits, admissions, lab orders,
+        prescriptions, discharges, bills, notes and clinical
+        records a patient has, plus the total. A Doctor asking for
+        a patient who is not theirs gets the PermissionError from
+        patient_history (the caller decides what to show then)."""
+        items = self.patient_history(pid, role=role,
+                                     user_doctor_id=user_doctor_id)
+        summary = {kind: 0 for kind in self.HISTORY_KINDS}
+        for it in items:
+            summary[it["kind"]] += 1
+        summary["total"] = len(items)
+        return summary
 
     def add_note(self, pid, note_text):
         p = self.patients_map.get(pid)
@@ -5293,6 +5598,176 @@ def staff_menu(hosp, role, user):
                           f"{summary['per_role'][role_name]}")
 
 
+def _print_history_item(item):
+    """One timeline line: date, kind label, title and details."""
+    kind = item["kind"].replace("_", " ").title()
+    when = item["date"] or "No date"
+    if item["time"]:
+        when += f" {item['time']}"
+    doctor = f" — {item['doctor']}" if item["doctor"] else ""
+    print(f"  [{when}] {kind}: {item['title']}{doctor}")
+    if item["details"]:
+        print(f"      {item['details']}")
+
+
+def medical_records_menu(hosp, role, user):
+    """Medical Records (Step 17, menu 31): one patient's complete
+    history timeline, plus the doctor's clinical record entries.
+
+    Viewing a history is every role (a Doctor only ever sees their
+    OWN patients' history — the server and Hospital enforce it);
+    adding and editing clinical entries is Admin + Doctor (a
+    Doctor only for their own patients, under their own doctor);
+    deleting an entry is Admin only, with a YES confirmation.
+    """
+    while True:
+        print("\n  --- Medical Records ---")
+        print("  1. Show a patient's full history")
+        print("  2. Add a medical record entry (Admin / Doctor)")
+        print("  3. Edit a medical record entry (Admin / Doctor)")
+        print("  4. Delete a medical record entry (Admin only)")
+        print("  5. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "5":
+            return
+        if opt not in ("1", "2", "3", "4"):
+            print("  Pick 1-5.")
+            continue
+        if opt == "1":
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            try:
+                items = hosp.patient_history(
+                    pid, role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            pat = hosp.patients_map.get(pid)
+            summary = hosp.history_summary(
+                pid, role=role, user_doctor_id=user.get("doctor_id"))
+            print(f"  {pat['name']} (#{pid}) — {summary['total']}"
+                  " record(s) in the history:")
+            for item in items:
+                _print_history_item(item)
+        elif opt == "2":
+            if not can(role, "manage_medical_records"):
+                print("  Only Admin and Doctor can add medical records.")
+                continue
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            print("  Doctors:")
+            for doc in hosp.doctors_map.values():
+                print(f"    {doc['id']} — {doc['name']} ({doc['spec']})")
+            doctor_id = input("  Doctor ID: ").strip().upper()
+            print("  Types: " + ", ".join(RECORD_TYPES))
+            record_type = input("  Type (blank = Consultation): "
+                                "").strip() or "Consultation"
+            title = input("  Title: ").strip()
+            details = input("  Details: ").strip()
+            date = input("  Date YYYY-MM-DD (blank = today): "
+                         "").strip() or None
+            apt_id = input("  Appointment ID (optional): "
+                           "").strip() or None
+            opd_raw = input("  OPD visit ID (optional): ").strip()
+            try:
+                opd_visit_id = int(opd_raw) if opd_raw else None
+            except ValueError:
+                print("  OPD visit ID must be a number.")
+                continue
+            try:
+                record = hosp.add_medical_record(
+                    pid, doctor_id, record_type, title, details,
+                    apt_id=apt_id, opd_visit_id=opd_visit_id, date=date,
+                    created_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Medical record #{record['id']} added — "
+                  f"{record['record_type']}: {record['title']}.")
+        elif opt == "3":
+            if not can(role, "manage_medical_records"):
+                print("  Only Admin and Doctor can edit medical records.")
+                continue
+            try:
+                rid = int(input("  Medical record ID: "))
+            except ValueError:
+                print("  Medical record ID must be a number.")
+                continue
+            record = hosp.get_medical_record(rid)
+            if record is None:
+                print("  Medical record not found.")
+                continue
+            print(f"  #{record['id']} — {record['record_type']}: "
+                  f"{record['title']} ({record['date']})")
+            print(f"  {record['details']}")
+            print("  Leave a field blank to keep it as it is.")
+            print("  Types: " + ", ".join(RECORD_TYPES))
+            record_type = input("  New type: ").strip()
+            title = input("  New title: ").strip()
+            details = input("  New details: ").strip()
+            date = input("  New date YYYY-MM-DD: ").strip()
+            apt_id = input("  New appointment ID: ").strip()
+            fields = {}
+            if record_type:
+                fields["record_type"] = record_type
+            if title:
+                fields["title"] = title
+            if details:
+                fields["details"] = details
+            if date:
+                fields["date"] = date
+            if apt_id:
+                fields["apt_id"] = apt_id
+            if not fields:
+                print("  Nothing to change.")
+                continue
+            try:
+                updated = hosp.update_medical_record(
+                    rid, role=role,
+                    user_doctor_id=user.get("doctor_id"), **fields)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Medical record #{rid} updated.")
+            print(f"  {updated['record_type']}: {updated['title']}")
+        elif opt == "4":
+            if role != "Admin":
+                print("  Only Admin can delete medical records.")
+                continue
+            try:
+                rid = int(input("  Medical record ID: "))
+            except ValueError:
+                print("  Medical record ID must be a number.")
+                continue
+            record = hosp.get_medical_record(rid)
+            if record is None:
+                print("  Medical record not found.")
+                continue
+            print(f"  #{record['id']} — {record['record_type']}: "
+                  f"{record['title']} ({record['date']})")
+            print(f"  {record['details']}")
+            confirm = input("  Type YES to delete this record: "
+                            "").strip()
+            if confirm != "YES":
+                print("  Not deleted.")
+                continue
+            try:
+                removed = hosp.delete_medical_record(rid, role=role)
+            except PermissionError as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Medical record #{rid} ({removed['title']})"
+                  " deleted.")
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -5340,6 +5815,7 @@ MENU = [
     ("28", "Laboratory", "view_lab"),  # Step 14: lab tests + orders
     ("29", "OPD / IPD", "view_opd_ipd"),  # Step 15: OPD visits + admissions
     ("30", "Staff Management", "view_staff"),  # Step 16: non-doctor staff
+    ("31", "Medical Records", "view_medical_records"),  # Step 17: patient history + clinical entries
 ]
 
 
@@ -5438,6 +5914,8 @@ def main():
             opd_ipd_menu(hosp, role, user)
         elif choice == "30":
             staff_menu(hosp, role, user)
+        elif choice == "31":
+            medical_records_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

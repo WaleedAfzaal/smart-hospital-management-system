@@ -200,6 +200,26 @@ staff member never touches patients, doctors, appointments or
 bills). The analytics report carries a "staff" block (total /
 active / on leave / left + per-role counts) that the CSV and PDF
 exports include too.
+
+Step 17 (Medical Records): ``GET /api/patients/<id>/history``
+returns one patient's complete history as a single timeline,
+newest first — appointments, OPD visits, IPD admissions, lab
+orders + results, prescriptions, discharges, bills, notes and
+clinical record entries, aggregated from the real data (nothing
+is duplicated); ``GET /api/patients/<id>/medical-records`` lists
+that patient's clinical record entries. ``POST
+/api/patients/<id>/medical-records`` adds a clinical entry (title
++ details required, type from Consultation / Diagnosis / Lab
+Review / Prescription Note / Follow-up / Procedure / Other,
+optional link to one appointment or OPD visit), ``POST
+/api/medical-records/<id>`` edits one and ``DELETE
+/api/medical-records/<id>`` removes one. Viewing a history is
+every role (a Doctor only ever sees their OWN patients' history);
+adding and editing is Admin + Doctor (a Doctor only for their own
+patients, under their own doctor); deleting is Admin only — a
+Receptionist never adds, edits or deletes clinical records. The
+patient detail also carries a ``history_summary`` (counts per
+kind) and the patient's ``medical_records``.
 """
 
 import argparse
@@ -219,6 +239,7 @@ from hospital import (APPOINTMENT_TYPES, BOOKING_STATUSES, DEFAULT_DB_PATH,
                       Hospital, PriorityQueue, binary_search, bubble_sort,
                       validate_appt_datetime, validate_gender,
                       validate_patient_details, validate_phone)
+from medical_records import RECORD_TYPES
 from notifications import NOTIFICATION_TYPES
 from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES
 from pdf_export import appointments_pdf, report_pdf
@@ -999,6 +1020,74 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         404)
                 return self._send_json({"ok": True, "staff": member})
 
+            # ---- Step 17: one patient's full history timeline
+            # (newest first — appointments, OPD visits, IPD
+            # admissions, lab orders, prescriptions, discharges,
+            # bills, notes and clinical record entries, aggregated
+            # from the real data). Viewing is every role; a Doctor
+            # only ever sees their OWN patients' history (the
+            # Hospital enforces it — a Doctor asking for another
+            # doctor's patient gets 403).
+            if path.startswith("/api/patients/") \
+                    and path.endswith("/history"):
+                raw = path.removeprefix("/api/patients/").removesuffix(
+                    "/history").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                try:
+                    items = hospital.patient_history(
+                        pid, role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id"))
+                    summary = hospital.history_summary(
+                        pid, role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                return self._send_json({
+                    "ok": True,
+                    "patient": _serialize_patient(
+                        hospital.patients_map[pid]),
+                    "history": items, "summary": summary,
+                })
+
+            # ---- Step 17: one patient's clinical record entries
+            # (newest first). A Doctor only ever sees their own
+            # doctor's entries (the list wrapper enforces it).
+            if path.startswith("/api/patients/") \
+                    and path.endswith("/medical-records"):
+                raw = path.removeprefix(
+                    "/api/patients/").removesuffix(
+                        "/medical-records").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                return self._send_json({
+                    "ok": True,
+                    "medical_records": hospital.list_medical_records(
+                        patient_id=pid, role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id")),
+                })
+
             if path.startswith("/api/patients/"):
                 raw = path.removeprefix("/api/patients/").strip("/")
                 try:
@@ -1016,7 +1105,22 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 # and the unpaid-bills warning. Step 14: it also
                 # carries their lab orders. Step 15: it also carries
                 # their OPD visits and IPD admissions, latest first.
+                # Step 17: it also carries their clinical record
+                # entries and a compact history summary (counts per
+                # kind) — a Doctor asking for a patient who is not
+                # theirs gets an empty summary here (the history
+                # endpoint itself refuses with 403), so the card
+                # never breaks for a doctor looking at another
+                # doctor's patient.
                 status = hospital.patient_discharge_status(pid)
+                try:
+                    history_summary = hospital.history_summary(
+                        pid, role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError:
+                    history_summary = {
+                        kind: 0 for kind in hospital.HISTORY_KINDS}
+                    history_summary["total"] = 0
                 return self._send_json(
                     {"ok": True, "patient": _serialize_patient(found),
                      "discharge_status": status,
@@ -1033,6 +1137,10 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                      "ipd_admissions": hospital.list_ipd_admissions(
                          patient_id=pid, role=self._user["role"],
                          user_doctor_id=self._user.get("doctor_id")),
+                     "medical_records": hospital.list_medical_records(
+                         patient_id=pid, role=self._user["role"],
+                         user_doctor_id=self._user.get("doctor_id")),
+                     "history_summary": history_summary,
                      "unpaid_bills": status["unpaid_bills"],
                      "unpaid_total": status["unpaid_total"]})
 
@@ -2277,6 +2385,153 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "staff": member,
                 })
 
+            # ---- Step 17: add a clinical record entry for a
+            # patient. Body: {doctor_id, record_type, title,
+            # details, date?, apt_id?, opd_visit_id?} — title and
+            # details are both required. Admin + Doctor only (a
+            # Doctor only for their own patients, under their own
+            # doctor — Hospital enforces it); a Receptionist gets
+            # 403.
+            if path.startswith("/api/patients/") \
+                    and path.endswith("/medical-records"):
+                if not can(role, "manage_medical_records"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/patients/").removesuffix(
+                    "/medical-records").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doctor_id:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Doctor ID is required."}, 400)
+                if doctor_id not in hospital.doctors_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor not found."}, 404)
+                record_type = str(
+                    data.get("record_type", "")).strip() or "Consultation"
+                if record_type not in RECORD_TYPES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Record type must be one of: "
+                         + ", ".join(RECORD_TYPES) + "."}, 400)
+                title = str(data.get("title", "")).strip()
+                if not title:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Record title is required."}, 400)
+                details = str(data.get("details", "")).strip()
+                if not details:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Record details are required."}, 400)
+                opd_visit_id = None
+                if data.get("opd_visit_id") not in (None, ""):
+                    opd_visit_id = _parse_int(data.get("opd_visit_id"))
+                    if opd_visit_id is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "OPD visit ID must be a number."},
+                            400)
+                try:
+                    record = hospital.add_medical_record(
+                        pid, doctor_id, record_type, title, details,
+                        apt_id=data.get("apt_id") or None,
+                        opd_visit_id=opd_visit_id,
+                        date=data.get("date") or None,
+                        created_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Medical record #{record['id']} added — "
+                               f"{record['record_type']}: "
+                               f"{record['title']}.",
+                    "medical_record": record,
+                })
+
+            # ---- Step 17: edit a clinical record entry. Body: any
+            # of {record_type, title, details, date, apt_id,
+            # opd_visit_id} — only the given fields change, the ID,
+            # patient and doctor never change. Admin + Doctor (a
+            # Doctor only their own entries — Hospital enforces it).
+            if path.startswith("/api/medical-records/"):
+                if not can(role, "manage_medical_records"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/medical-records/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    rid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Medical record ID must be a number."},
+                        400)
+                if hospital.get_medical_record(rid) is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Medical record not found."}, 404)
+                fields = {}
+                if "record_type" in data and data["record_type"] is not None:
+                    record_type = str(data["record_type"]).strip()
+                    if record_type not in RECORD_TYPES:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Record type must be one of: "
+                             + ", ".join(RECORD_TYPES) + "."}, 400)
+                    fields["record_type"] = record_type
+                for key in ("title", "details", "date", "apt_id"):
+                    if key in data and data[key] is not None:
+                        fields[key] = data[key]
+                if "opd_visit_id" in data \
+                        and data["opd_visit_id"] is not None:
+                    if data["opd_visit_id"] == "":
+                        fields["opd_visit_id"] = None
+                    else:
+                        opd_visit_id = _parse_int(data["opd_visit_id"])
+                        if opd_visit_id is None:
+                            return self._send_json(
+                                {"ok": False,
+                                 "error": "OPD visit ID must be a number."},
+                                400)
+                        fields["opd_visit_id"] = opd_visit_id
+                if not fields:
+                    return self._send_json(
+                        {"ok": False, "error": "Nothing to change."}, 400)
+                try:
+                    record = hospital.update_medical_record(
+                        rid, role=role,
+                        user_doctor_id=self._user.get("doctor_id"),
+                        **fields)
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Medical record #{rid} updated.",
+                    "medical_record": record,
+                })
+
             # ---- Edit Patient (Step 5): POST /api/patients/<id> with
             # any of {name, age, problem} — only the given fields
             # change, the ID never changes. Admin + Receptionist only.
@@ -3050,6 +3305,36 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "ok": True,
                     "message": f"Staff #{sid} ({removed['name']})"
                                " deleted.",
+                })
+            # ---- Step 17: delete a clinical record entry (Admin
+            # only). The dashboard asks for confirmation before
+            # calling this — the server itself just deletes that one
+            # entry: the patient, appointments, lab orders,
+            # prescriptions and everything else are never touched.
+            if path.startswith("/api/medical-records/"):
+                if not can(user["role"], "delete_medical_record"):
+                    return self._forbidden(user["role"])
+                raw = path.removeprefix("/api/medical-records/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    rid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Medical record ID must be a number."},
+                        400)
+                removed = hospital.delete_medical_record(
+                    rid, role=user["role"])
+                if removed is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Medical record not found."}, 404)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Medical record #{rid} "
+                               f"({removed['title']}) deleted.",
                 })
             if path.startswith("/api/patients/"):
                 if not can(user["role"], "delete_patient"):

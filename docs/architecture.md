@@ -326,11 +326,11 @@ doctor also joins the shift rotation.
   users under Settings). Departments is a real view (specializations
   with doctor/appointment counts — departments come from doctor
   specializations, there is no separate Departments module yet).
-  Only Medical Records is still marked "Soon" and opens an honest
-  note instead of a dead page. Laboratory is real since Step 14
-  (catalogue, orders, results — see the "Laboratory Management —
-  Step 14" section below), OPD/IPD is real since Step 15, and Staff
-  Management is real since Step 16.
+  No sidebar item is marked "Soon" any more — Medical Records
+  became real in Step 17, the last of the four "Soon" modules.
+  Laboratory is real since Step 14 (catalogue, orders, results —
+  see the "Laboratory Management — Step 14" section below), OPD/IPD
+  is real since Step 15, and Staff Management is real since Step 16.
   Settings is real (hospital info, theme, change password, users for
   Admin). Charts are inline SVG drawn in vanilla JS — no CDN, the
   page works offline.
@@ -738,7 +738,8 @@ doctor also joins the shift rotation.
   (ordered / collected / completed / cancelled + revenue from
   Completed orders) that the CSV and PDF exports include too.
 - **Frontend:** the sidebar Laboratory entry is real (the "Soon"
-  badge is gone; OPD/IPD, Staff and Medical Records stay "Soon") —
+  badge is gone; OPD/IPD became real in Step 15, Staff in Step 16
+  and Medical Records in Step 17 — no "Soon" remains) —
   catalogue with add / edit / delete, an order form, and all lab
   orders with search + status filter. The patient card has a **Lab
   Tests** section (orders with status, results and flags, who
@@ -778,7 +779,8 @@ doctor also joins the shift rotation.
   block (total / active / on leave / left + per-role counts) that
   the CSV and PDF exports include too.
 - **Frontend:** the sidebar Staff entry is real (the "Soon" badge
-  is gone; only Medical Records stays "Soon") — staff list with
+  is gone; Medical Records became real in Step 17, so no "Soon"
+  remains) — staff list with
   search + role/shift/status/department filters, an add form, and
   Edit / Status / Delete buttons (Admin only), plus a summary
   (total, active, on leave, left, per-role counts). Reports show
@@ -786,6 +788,73 @@ doctor also joins the shift rotation.
   Management.
 - Tests: `tests/test_staff.py` (core + API — see the Step 16 count
   in `ideas.md`).
+
+## Medical Records — Step 17 (`medical_records.py` + `hospital.py` + `auth.py` + `server.py` + `web/`)
+
+- **Store:** `medical_records.py` (`MedicalRecordStore`, same shape
+  as `staff.py` — one persistent sqlite connection + lock,
+  in-memory when no db path): table `medical_records` (id,
+  patient_id, patient_name, doctor_id, doctor_name, date,
+  record_type, title, details, apt_id, opd_visit_id, created_by,
+  created_at, updated_at). Types: Consultation / Diagnosis / Lab
+  Review / Prescription Note / Follow-up / Procedure / Other.
+- **Clinical entries:** add (title + details both required; type
+  must be one of the seven; date YYYY-MM-DD with blank meaning
+  today; optional link to one appointment by APT ID or one OPD
+  visit by id — the link must belong to the same patient), edit
+  (only the given fields change; the ID, patient and doctor never
+  change), delete (Admin only, with a YES confirmation in the CLI
+  and a confirm dialog in the dashboard — deleting an entry
+  removes only that entry, never the patient, appointments, lab
+  orders, prescriptions or anything else). Search by part of the
+  title or details (case-insensitive) + filters by patient /
+  doctor / type.
+- **Timeline:** `Hospital.patient_history` builds one patient's
+  complete history NEWEST first by AGGREGATING the real data —
+  appointments, OPD visits, IPD admissions, lab orders (with the
+  result value + Normal/High/Low flag), prescriptions, discharges,
+  bills, notes and clinical record entries. Nothing is duplicated
+  or stored separately, so the timeline can never drift from the
+  records. Each item carries date, time ("" when none), kind,
+  title, details, doctor ("" when none) and ref_id. Notes carry no
+  date of their own, so they sit on the patient's registration
+  date; rows with no date at all sort oldest. `history_summary`
+  counts the items per kind (+ total) for the patient detail
+  payload.
+- **Roles:** viewing a history is every role (a Doctor only ever
+  sees their OWN patients' history — "own" means care under their
+  linked doctor: any appointment, OPD visit, IPD admission or lab
+  order); adding and editing entries is Admin + Doctor (a Doctor
+  only for their own patients, under their own doctor); deleting
+  is Admin only; a Receptionist never adds, edits or deletes
+  clinical records (unauthenticated API calls get 401, disallowed
+  roles 403, unknown patient/record 404, bad values 400). The
+  patient detail payload still works for a Doctor looking at
+  another doctor's patient — it carries an empty history summary
+  instead of failing (the history endpoint itself refuses with
+  403).
+- **API:** `GET /api/patients/<id>/history` (patient + timeline +
+  summary), `GET /api/patients/<id>/medical-records` (that
+  patient's entries, newest first), `POST
+  /api/patients/<id>/medical-records`, `POST
+  /api/medical-records/<id>`, `DELETE /api/medical-records/<id>`.
+  The patient detail (`GET /api/patients/<id>`) also carries
+  `medical_records` and a `history_summary`.
+- **Frontend:** the sidebar Medical Records entry is real — the
+  LAST "Soon" badge is gone, so no sidebar item carries "Soon"
+  any more. The view picks a patient by ID or by name (or arrives
+  from a patient card's **Medical Record** button), then shows the
+  full timeline with kind labels, an Add Entry form, and Edit /
+  Delete buttons on the clinical entries, plus a Print button
+  (`window.print()` — the picker and the add form are marked
+  no-print, so only the record prints). **CLI:** menu 31. Medical
+  Records. **Also fixed in this step:** Step 16 had left `"staff"`
+  out of the dashboard's `OP_PERMS` table, so clicking Staff
+  Management showed "Not allowed for your role" for every role —
+  the entry is added now (with `"records"`), and both got a
+  subtitle in the `OPS` table.
+- Tests: `tests/test_medical_records.py` (core + API + history +
+  persistence — see the Step 17 count in `ideas.md`).
 
 ## Server (`server.py`)
 
