@@ -122,6 +122,25 @@ series, cancelled and no-show lists); ``GET
 /api/reports/analytics.csv`` and ``.pdf`` export the same report
 (the PDF is the pure-Python generator in ``pdf_export.py``). A Doctor
 only ever sees their own queue's figures in reports.
+
+Step 13 (Discharge + Prescriptions): ``POST
+/api/patients/<id>/discharge`` discharges a patient — frees their
+bed at once and records who/when/why (Admin any patient, Doctor
+only their own patients, Receptionist gets 403); unpaid bills are
+returned as a warning, never a block. ``GET
+/api/patients/<id>/discharge`` reads the discharge history.
+``POST /api/patients/<id>/prescriptions`` writes a prescription
+(medicines as line items; Admin any doctor, Doctor only their own
+patients under their own doctor) and ``GET
+/api/patients/<id>/prescriptions`` lists them; ``GET
+/api/prescriptions/<id>`` returns one prescription with its items
+and dispensed state, and ``POST /api/prescriptions/<id>/dispense``
+dispenses it at the pharmacy (Admin/Receptionist only, whole or
+item-by-item — a double dispense is refused). The patient detail
+(``GET /api/patients/<id>``) also carries the discharge status,
+discharge history, prescriptions and the unpaid-bills warning, and
+every serialized patient carries a ``discharged`` flag for the
+patient-list marker.
 """
 
 import argparse
@@ -263,6 +282,10 @@ def _serialize_patient(patient: Dict[str, Any]) -> Dict[str, Any]:
         "father_name": patient.get("father_name") or "",
         "phone": patient.get("phone") or "",
         "gender": patient.get("gender") or "",
+        # Step 13: currently discharged (latest event is a discharge
+        # and no bed is occupied) — the patient-list marker.
+        "discharged": hospital.patient_discharge_status(
+            patient["id"])["discharged"],
     }
 
 
@@ -577,6 +600,73 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "patients": [_serialize_patient(p) for p in ordered],
                 })
 
+            # ---- Step 13: discharge history for one patient.
+            # Every role may read it (view).
+            if path.startswith("/api/patients/") and path.endswith("/discharge"):
+                raw = path.removeprefix("/api/patients/").removesuffix("/discharge").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                return self._send_json({
+                    "ok": True, "patient_id": pid,
+                    "discharge_status": hospital.patient_discharge_status(pid),
+                    "history": hospital.discharge_history(pid),
+                })
+
+            # ---- Step 13: prescriptions for one patient. A Doctor
+            # linked to one doctor only ever sees that doctor's
+            # prescriptions, whatever they ask for.
+            if path.startswith("/api/patients/") and path.endswith("/prescriptions"):
+                raw = path.removeprefix("/api/patients/").removesuffix("/prescriptions").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                return self._send_json({
+                    "ok": True, "patient_id": pid,
+                    "prescriptions": hospital.list_prescriptions(
+                        patient_id=pid, role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id")),
+                })
+
+            # ---- Step 13: one prescription with its items and
+            # dispensed state. A Doctor linked to one doctor may only
+            # read their own doctor's prescriptions.
+            if path.startswith("/api/prescriptions/"):
+                raw = path.removeprefix("/api/prescriptions/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    rid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Prescription ID must be a number."}, 400)
+                rx = hospital.get_prescription(rid)
+                if rx is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Prescription not found."}, 404)
+                doctor_filter = self._doctor_filter()
+                if doctor_filter is not None \
+                        and doctor_filter != rx["doctor_id"]:
+                    return self._forbidden(self._user["role"])
+                return self._send_json({"ok": True, "prescription": rx})
+
             if path.startswith("/api/patients/"):
                 raw = path.removeprefix("/api/patients/").strip("/")
                 try:
@@ -589,8 +679,19 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 if not found:
                     return self._send_json(
                         {"ok": False, "error": "Patient not found."}, 404)
+                # Step 13: the patient detail also carries the
+                # discharge status + history, their prescriptions
+                # and the unpaid-bills warning.
+                status = hospital.patient_discharge_status(pid)
                 return self._send_json(
-                    {"ok": True, "patient": _serialize_patient(found)})
+                    {"ok": True, "patient": _serialize_patient(found),
+                     "discharge_status": status,
+                     "discharge_history": hospital.discharge_history(pid),
+                     "prescriptions": hospital.list_prescriptions(
+                         patient_id=pid, role=self._user["role"],
+                         user_doctor_id=self._user.get("doctor_id")),
+                     "unpaid_bills": status["unpaid_bills"],
+                     "unpaid_total": status["unpaid_total"]})
 
             if path == "/api/doctors":
                 docs = hospital.doctors_map.values()
@@ -1187,6 +1288,101 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 return self._send_json({
                     "ok": True, "message": "Note added.",
                     "patient": _serialize_patient(patient),
+                })
+
+            # ---- Step 13: Discharge a patient. Frees their bed at
+            # once and records who/when/why. Admin discharges anyone;
+            # a Doctor only their own patients (the fine rule lives
+            # in Hospital.discharge_patient); a Receptionist gets
+            # 403. Unpaid bills come back as a WARNING, never a block.
+            if path.startswith("/api/patients/") and path.endswith("/discharge"):
+                if not can(role, "discharge_patient"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/patients/").removesuffix("/discharge").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                try:
+                    result = hospital.discharge_patient(
+                        pid, reason=data.get("reason", ""),
+                        notes=data.get("notes", ""),
+                        discharged_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                rec = result["discharge"]
+                msg = (f"Discharged {rec['patient_name']} (#{pid})"
+                       + (f" — bed {result['bed_freed']} freed."
+                          if result["bed_freed"] is not None
+                          else " — no bed occupied."))
+                if result["unpaid_total"]:
+                    msg += (f" Warning: Rs {result['unpaid_total']} still"
+                            f" owed ({result['unpaid_bills']} unpaid bill(s)).")
+                return self._send_json({
+                    "ok": True, "message": msg, **result,
+                    "patient": _serialize_patient(
+                        hospital.patients_map[pid]),
+                })
+
+            # ---- Step 13: Write a prescription for a patient.
+            # Body: {doctor_id, apt_id?, items: [{medicine, dose,
+            # timing, duration, notes?}]}. Admin any doctor; a Doctor
+            # only their own patients under their own doctor (the
+            # fine rule lives in Hospital.create_prescription); a
+            # Receptionist gets 403.
+            if path.startswith("/api/patients/") and path.endswith("/prescriptions"):
+                if not can(role, "write_prescription"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/patients/").removesuffix("/prescriptions").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doctor_id:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor ID is required."}, 400)
+                items = data.get("items")
+                if not isinstance(items, list) or not items:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "At least one medicine is required."}, 400)
+                try:
+                    rx = hospital.create_prescription(
+                        pid, doctor_id, items,
+                        apt_id=data.get("apt_id"),
+                        prescribed_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Prescription #{rx['id']} written for "
+                               f"{rx['patient_name']} by {rx['doctor_name']}.",
+                    "prescription": rx,
                 })
 
             # ---- Edit Patient (Step 5): POST /api/patients/<id> with
@@ -1844,6 +2040,48 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "ok": True,
                     "message": f"{count} notification(s) marked read.",
                     "marked": count, "unread_count": 0,
+                })
+
+            # ---- Step 13: dispense a prescription at the pharmacy.
+            # Body: {positions?: [0-based item numbers]} — None means
+            # all items. Admin + Receptionist only (a Doctor gets
+            # 403); a double dispense is refused with a 400.
+            if path.startswith("/api/prescriptions/") and path.endswith("/dispense"):
+                if not can(role, "dispense_prescription"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/prescriptions/").removesuffix("/dispense").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    rid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Prescription ID must be a number."}, 400)
+                positions = data.get("positions")
+                if positions is not None:
+                    if not isinstance(positions, list) \
+                            or any(not isinstance(p, int) or isinstance(p, bool)
+                                   for p in positions):
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "positions must be a list of item numbers."}, 400)
+                try:
+                    rx = hospital.dispense_prescription(
+                        rid, dispensed_by=self._user["username"], role=role,
+                        positions=positions)
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Prescription #{rid} is now {rx['status']} "
+                               f"({rx['dispensed_count']}/{rx['total_items']}"
+                               " items dispensed).",
+                    "prescription": rx,
                 })
 
         return self._send_json(

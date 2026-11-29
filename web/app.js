@@ -495,10 +495,11 @@ function renderAddPatient(msg = "", ok = true) {
 function patientsTable(patients) {
   if (!patients.length) return `<p class="muted">No patients yet. Add one first.</p>`;
   return `<table class="tbl"><thead><tr>
-      <th>ID</th><th>Name</th><th>Age</th><th>Problem</th><th>Visits</th>
+      <th>ID</th><th>Name</th><th>Age</th><th>Problem</th><th>Visits</th><th>Status</th>
     </tr></thead><tbody>
     ${patients.map((p) => `<tr><td>${p.id}</td><td>${esc(p.name)}</td><td>${p.age}</td>
-      <td>${esc(p.problem)}</td><td>${p.visits}</td></tr>`).join("")}
+      <td>${esc(p.problem)}</td><td>${p.visits}</td>
+      <td>${p.discharged ? `<span class="tag tag-discharge">Discharged</span>` : "—"}</td></tr>`).join("")}
     </tbody></table>`;
 }
 
@@ -521,11 +522,15 @@ function renderViewSorted() {
 
 function patientCard(p) {
   /* Step 5: Edit (Admin/Receptionist) and Delete (Admin only) live on
-     the card — the server enforces the same rules. */
+     the card — the server enforces the same rules. Step 13: a
+     "Discharged" badge when the patient is currently discharged,
+     a Discharge button (Admin/Doctor) and a Prescriptions section
+     (every role — the server enforces who may write or dispense). */
   const canEdit = currentUser && ["Admin", "Receptionist"].includes(currentUser.role);
   const canDelete = currentUser && currentUser.role === "Admin";
+  const canDischarge = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
   return `<div class="card">
-    <h3>${esc(p.name)} <span class="muted">#${p.id}</span></h3>
+    <h3>${esc(p.name)} <span class="muted">#${p.id}</span>${p.discharged ? ` <span class="tag tag-discharge">Discharged</span>` : ""}</h3>
     <p>Age: <b>${p.age}</b> &nbsp;•&nbsp; Problem: <b>${esc(p.problem)}</b> &nbsp;•&nbsp; Visits: <b>${p.visits}</b></p>
     ${p.father_name || p.phone || p.gender ? `<p class="muted">${p.father_name ? `Father: <b>${esc(p.father_name)}</b> &nbsp;•&nbsp; ` : ""}${p.phone ? `Phone: <b>${esc(p.phone)}</b> &nbsp;•&nbsp; ` : ""}${p.gender ? `Gender: <b>${esc(p.gender)}</b>` : ""}</p>` : ""}
     <p class="muted">Notes (${p.notes.length}):</p>
@@ -536,7 +541,13 @@ function patientCard(p) {
       ${canEdit ? `<button type="button" class="btn btn-primary" data-edit-patient="${p.id}">Edit</button>` : ""}
       ${canDelete ? `<button type="button" class="btn btn-danger" data-delete-patient="${p.id}">Delete</button>` : ""}
     </div>` : ""}
+    <div class="btn-row" style="margin-top:10px">
+      ${canDischarge ? `<button type="button" class="btn btn-primary" data-discharge-patient="${p.id}">Discharge</button>` : ""}
+      <button type="button" class="btn btn-ghost" data-prescriptions-patient="${p.id}">Prescriptions</button>
+    </div>
+    <div data-discharge-slot="${p.id}"></div>
     <div data-edit-slot="${p.id}"></div>
+    <div data-rx-slot="${p.id}"></div>
   </div>`;
 }
 
@@ -600,6 +611,190 @@ function wirePatientCard(container, p) {
       renderFindPatient(res.ok ? res.message : errOf(res), res.ok);
     });
   }
+  /* Step 13: Discharge button — the confirmation shows the bed that
+     will be freed and the unpaid-bills WARNING (unpaid bills never
+     block the discharge). The server enforces the role rule. */
+  const disBtn = container.querySelector(`[data-discharge-patient="${p.id}"]`);
+  if (disBtn) {
+    disBtn.addEventListener("click", async () => {
+      const det = await api(`/api/patients/${p.id}`);
+      if (!det.ok) { toast(errOf(det), true); return; }
+      const st = det.discharge_status || {};
+      const warn = st.unpaid_total
+        ? `\n\nWARNING: ${st.unpaid_bills} unpaid bill(s), Rs ${st.unpaid_total} still owed. Discharge is NOT blocked, but collect it.`
+        : "\n\nNo unpaid bills.";
+      const bed = st.bed_no
+        ? `\nBed ${st.bed_no} will be freed.`
+        : "\nNo bed occupied (discharge from care).";
+      if (!confirm(`Discharge ${p.name} (#${p.id})?${bed}${warn}\n\nRecord, notes, appointments, bills and prescriptions are KEPT.`)) return;
+      const reason = prompt("Reason for discharge (optional):", "") || "";
+      const res = await api(`/api/patients/${p.id}/discharge`, "POST", { reason });
+      await loadState();
+      toast(res.ok ? res.message : errOf(res), !res.ok);
+      renderFindPatient(res.ok ? res.message : errOf(res), res.ok);
+    });
+  }
+  /* Step 13: Prescriptions button — opens the prescriptions
+     section under the card (list + write form + dispense + print). */
+  const rxBtn = container.querySelector(`[data-prescriptions-patient="${p.id}"]`);
+  if (rxBtn) {
+    rxBtn.addEventListener("click", async () => {
+      const slot = container.querySelector(`[data-rx-slot="${p.id}"]`);
+      if (!slot) return;
+      if (slot.dataset.open === "1") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
+      slot.dataset.open = "1";
+      await renderRxSection(slot, p);
+    });
+  }
+  /* Step 13: discharge history — the latest discharge (if any) under
+     the card, so the record is visible on the patient page. */
+  (async () => {
+    const slot = container.querySelector(`[data-discharge-slot="${p.id}"]`);
+    if (!slot) return;
+    const det = await api(`/api/patients/${p.id}`);
+    if (!det.ok || !det.discharge_history || !det.discharge_history.length) return;
+    const latest = det.discharge_history[0];
+    slot.innerHTML = `<p class="muted" style="margin-top:8px">Discharged: ${esc(latest.discharged_at)} by ${esc(latest.discharged_by)}${latest.bed_no ? ` — bed ${latest.bed_no} freed` : " — no bed occupied"}${latest.reason ? ` — ${esc(latest.reason)}` : ""}${det.discharge_history.length > 1 ? ` (${det.discharge_history.length} discharges total)` : ""}</p>`;
+  })();
+}
+
+/* Step 13: the prescriptions section under a patient card — the list
+   (with per-item dispensed state), a write form for Admin/Doctor,
+   Dispense for Admin/Receptionist, and View/Print for every role.
+   The server enforces every role rule; this only hides buttons. */
+async function renderRxSection(slot, p) {
+  const res = await api(`/api/patients/${p.id}/prescriptions`);
+  if (!res.ok) {
+    slot.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+    return;
+  }
+  const list = res.prescriptions || [];
+  const canWrite = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const canDispense = currentUser && ["Admin", "Receptionist"].includes(currentUser.role);
+  const docs = state ? state.doctors : [];
+  slot.innerHTML = `
+    <div class="card" style="margin-top:12px">
+      <h3>Prescriptions</h3>
+      ${list.length ? list.map((rx) => `
+        <div style="border-top:1px solid var(--hatch-widget-border, #e2e8f0); padding-top:8px; margin-top:8px">
+          <p><b>#${rx.id}</b> — ${esc(rx.date)} — ${esc(rx.doctor_name)} — <span class="tag ${rx.status === "Dispensed" ? "tag-done" : "tag-pending"}">${esc(rx.status)}</span> (${rx.dispensed_count}/${rx.total_items} dispensed)</p>
+          <ul class="q-list">${rx.items.map((it) => `<li>${esc(it.medicine)} — ${esc(it.dose)} — ${esc(it.timing)} — ${esc(it.duration)}${it.notes ? ` (${esc(it.notes)})` : ""}${it.dispensed ? ` <span class="muted">[dispensed]</span>` : ""}</li>`).join("")}</ul>
+          <div class="btn-row">
+            <button type="button" class="btn btn-ghost" data-rx-print="${rx.id}">View / Print</button>
+            ${canDispense && rx.status !== "Dispensed" ? `<button type="button" class="btn btn-primary" data-rx-dispense="${rx.id}">Dispense</button>` : ""}
+          </div>
+        </div>`).join("") : `<p class="muted">No prescriptions yet.</p>`}
+      ${canWrite ? `
+      <form class="form-grid" data-rx-form="${p.id}" style="margin-top:12px">
+        <h3>Write Prescription</h3>
+        ${docs.length ? `
+        <div class="field"><label>Doctor</label>
+          <select name="doctor_id">
+            ${docs.map((d) => `<option value="${d.id}"${currentUser && currentUser.doctor_id === d.id ? " selected" : ""}>${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
+          </select></div>` : `<p class="muted">No doctors yet — ask Admin to add one first.</p>`}
+        <div class="field"><label>Appointment ID (optional)</label>
+          <input type="text" name="apt_id" placeholder="e.g. APT-0001"></div>
+        <div data-rx-items="${p.id}">
+          <div class="rx-item-block">
+            <div class="field-row">
+              <div class="field"><label>Medicine</label><input type="text" name="medicine" required></div>
+              <div class="field"><label>Dose</label><input type="text" name="dose" placeholder="500mg" required></div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label>Timing</label><input type="text" name="timing" placeholder="3 times a day after food" required></div>
+              <div class="field"><label>Duration</label><input type="text" name="duration" placeholder="5 days" required></div>
+            </div>
+            <div class="field"><label>Notes (optional)</label><input type="text" name="notes"></div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-ghost" data-rx-add-item="${p.id}">+ Add Medicine</button>
+          <button type="submit" class="btn btn-primary">Save Prescription</button>
+        </div>
+      </form>` : ""}
+    </div>`;
+  slot.querySelectorAll("[data-rx-print]").forEach((b) => {
+    b.addEventListener("click", () => renderPrescriptionDetail(Number(b.dataset.rxPrint)));
+  });
+  slot.querySelectorAll("[data-rx-dispense]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm("Dispense this prescription at the pharmacy?\n\nAll its medicines will be marked dispensed.")) return;
+      const r = await api(`/api/prescriptions/${b.dataset.rxDispense}/dispense`, "POST", {});
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok) renderRxSection(slot, p);
+    });
+  });
+  const addBtn = slot.querySelector(`[data-rx-add-item="${p.id}"]`);
+  if (addBtn) {
+    addBtn.addEventListener("click", () => {
+      const items = slot.querySelector(`[data-rx-items="${p.id}"]`);
+      const block = items.querySelector(".rx-item-block").cloneNode(true);
+      block.querySelectorAll("input").forEach((i) => { i.value = ""; });
+      items.appendChild(block);
+    });
+  }
+  const form = slot.querySelector(`[data-rx-form="${p.id}"]`);
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = new FormData(form);
+      const items = [...form.querySelectorAll(".rx-item-block")].map((b) => ({
+        medicine: b.querySelector('[name="medicine"]').value.trim(),
+        dose: b.querySelector('[name="dose"]').value.trim(),
+        timing: b.querySelector('[name="timing"]').value.trim(),
+        duration: b.querySelector('[name="duration"]').value.trim(),
+        notes: b.querySelector('[name="notes"]').value.trim(),
+      })).filter((it) => it.medicine);
+      if (!items.length) { toast("At least one medicine is required.", true); return; }
+      const r = await api(`/api/patients/${p.id}/prescriptions`, "POST", {
+        doctor_id: f.get("doctor_id"),
+        apt_id: (f.get("apt_id") || "").trim() || null,
+        items,
+      });
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok) renderRxSection(slot, p);
+    });
+  }
+}
+
+/* Step 13: one prescription as a clean print-friendly page — hospital
+   name, patient, doctor, date, medicine table, signature line. The
+   existing print CSS hides the sidebar, top bar and buttons, so only
+   this card prints. */
+async function renderPrescriptionDetail(id) {
+  const res = await api(`/api/prescriptions/${id}`);
+  if (!res.ok) {
+    body.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>
+      <div class="btn-row"><button type="button" class="btn btn-ghost" onclick="openOp('find-patient')">← Back to Find Patient</button></div>`;
+    return;
+  }
+  const rx = res.prescription;
+  const pat = state ? state.patients.find((x) => x.id === rx.patient_id) : null;
+  body.innerHTML = `
+    <div class="btn-row no-print" style="margin-bottom:10px">
+      <button type="button" class="btn btn-ghost" onclick="openOp('find-patient')">← Back to Find Patient</button>
+    </div>
+    <div class="card">
+      <h3>City Care Hospital</h3>
+      <p class="muted">Prescription #${rx.id} — ${esc(rx.date)} — <span class="tag ${rx.status === "Dispensed" ? "tag-done" : "tag-pending"}">${esc(rx.status)}</span></p>
+      <div class="kv">
+        <div><b>Patient</b></div><div>${esc(rx.patient_name)} (#${rx.patient_id})${pat ? ` — Age ${pat.age}${pat.gender ? ` — ${esc(pat.gender)}` : ""}` : ""}</div>
+        <div><b>Doctor</b></div><div>${esc(rx.doctor_name)} (${esc(rx.doctor_id)})</div>
+        <div><b>Appointment</b></div><div>${esc(rx.apt_id || "—")}</div>
+        <div><b>Written by</b></div><div>${esc(rx.prescribed_by || "—")}</div>
+        ${rx.status === "Dispensed" ? `<div><b>Dispensed</b></div><div>${esc(rx.dispensed_by || "—")} on ${esc(rx.dispensed_at || "—")}</div>` : ""}
+      </div>
+      <table class="tbl" style="margin-top:14px"><thead><tr>
+        <th>#</th><th>Medicine</th><th>Dose</th><th>Timing</th><th>Duration</th><th>Notes</th><th>Dispensed</th>
+      </tr></thead><tbody>
+      ${rx.items.map((it, i) => `<tr><td>${i + 1}</td><td>${esc(it.medicine)}</td><td>${esc(it.dose)}</td><td>${esc(it.timing)}</td><td>${esc(it.duration)}</td><td>${esc(it.notes || "—")}</td><td>${it.dispensed ? "Yes" : "No"}</td></tr>`).join("")}
+      </tbody></table>
+      <p style="margin-top:28px">Doctor's signature: ____________________</p>
+    </div>
+    <div class="btn-row no-print">
+      <button type="button" class="btn btn-primary" id="rx-print">Print</button>
+    </div>`;
+  document.getElementById("rx-print").addEventListener("click", () => window.print());
 }
 
 function renderFindPatient(msg = "", ok = true) {

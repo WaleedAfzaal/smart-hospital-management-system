@@ -57,6 +57,10 @@ Both the CLI (`python hospital.py`) and the web dashboard ask you to log in firs
 | View bills, reports & CSV export | ✅ | ✅ | ✅ |
 | View notifications (own queue for a linked Doctor) | ✅ | ✅ | ✅ |
 | Analytics reports (own queue for a linked Doctor) | ✅ | ✅ | ✅ |
+| Discharge patients (Doctor: only their own patients) | ✅ | ✅* | ❌ |
+| Write prescriptions (Doctor: only their own patients) | ✅ | ✅* | ❌ |
+| Dispense prescriptions (pharmacy) | ✅ | ❌ | ✅ |
+| View discharge history & prescriptions (Doctor: only their own doctor's) | ✅ | ✅ | ✅ |
 | Change own password | ✅ | ✅ | ✅ |
 
 A Doctor account can be **linked to one doctor** (e.g. `D1`) — then the dashboard and the CLI show only that doctor's appointment queue. A Doctor with no linked doctor sees all queues.
@@ -304,6 +308,55 @@ leave only. A Receptionist views availability and slots only.
   add/remove leave) and Appointments → **Holidays** (list/add/delete).
   The booking form's slot chips come live from the same slots API.
 
+## Discharge & Prescriptions
+
+A patient can be **discharged** — their bed frees up at once and the
+discharge is recorded (who, when, from which bed, why). A patient who
+occupies no bed can still be discharged from care the same way, with
+no bed to free. The patient keeps their record, notes, appointments,
+bills and prescriptions; only the bed is freed and nothing else is
+removed — active queue entries stay exactly as they are. Discharge
+records are an audit trail: they are only ever added, never edited or
+deleted, even if the patient is deleted later.
+
+**Unpaid bills never block a discharge** — they are shown as a
+warning instead ("Rs 2500 still owed, 1 unpaid bill"), so the staff
+can see the money and collect it, but the discharge always goes
+through.
+
+A doctor **writes a prescription** — medicines as line items
+(medicine name, dose, timing/frequency, duration in days, optional
+notes), linked to the patient, the prescribing doctor and optionally
+one appointment (its APT ID). The pharmacy **dispenses** it: whole,
+or item by item — a partly dispensed prescription stays **Active**
+with the dispensed items marked, and becomes **Dispensed** (with who
+and when) once every item is handed out. Dispensing an item twice is
+refused, and "dispense all" on a partly dispensed prescription
+finishes the remaining items instead of tripping over the ones already
+given. Every prescription has a clean **print view** — hospital name,
+patient, doctor, date, medicine table and a signature line — that
+prints on its own (sidebar and buttons stay off the paper).
+
+**Who can do what:** Admin discharges anyone and prescribes for
+anyone, and dispenses. A Doctor only discharges and prescribes their
+OWN patients (patients with an appointment under their linked doctor,
+under that same doctor) and never dispenses. A Receptionist cannot
+discharge or prescribe, but CAN dispense at the pharmacy. Viewing
+discharge history and prescriptions is every role — a Doctor linked
+to one doctor only ever sees that doctor's prescriptions.
+
+- **CLI:** menu **26. Discharge Patient** (confirmation shows the bed
+  to be freed and the unpaid-bills warning) and menu **27.
+  Prescriptions** (view a patient's prescriptions, write a new one,
+  dispense at the pharmacy, print one).
+- **Dashboard:** Find Patient → the patient card shows a **Discharged**
+  badge when the patient is currently discharged, the latest discharge
+  (who/when/bed/reason), a **Discharge** button (with the unpaid-bills
+  warning in the confirmation) and a **Prescriptions** section (list
+  with per-item dispensed state, write form with + Add Medicine,
+  Dispense and View / Print buttons). The patient list (View Sorted)
+  has a Status column with the same Discharged marker.
+
 ## Quick Start
 
 1. Clone the repository:
@@ -345,6 +398,7 @@ python hospital.py
 ├── auth.py                   # Login & roles — password hashing, users table, permissions
 ├── billing.py                # Billing & reports data — bills table, totals, CSV export
 ├── database.py               # SQLite persistence — save/load whole state to hospital.db
+├── discharge.py              # Discharge + prescriptions — discharges, prescriptions & items tables
 ├── pdf_export.py             # Pure-Python PDF generator (stdlib only) for the appointments table
 ├── status_history.py         # Append-only appointment status history table
 ├── hospital.db               # Local database file (auto-created, gitignored, never committed)

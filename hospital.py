@@ -96,6 +96,21 @@ figures (totals, by status, rates, per-doctor and per-department
 breakdowns, revenue from Paid bills, per-day series, cancelled and
 no-show lists) and exports as CSV (``report_to_csv``) or PDF (see
 pdf_export.py).
+
+Step 13 (Discharge + Prescription): a patient can be discharged —
+their bed frees up at once and the discharge (who, when, from which
+bed, why) is recorded in ``discharges`` (see discharge.py); a
+discharge from care without a bed is recorded the same way, with no
+bed to free. Unpaid bills never block a discharge — they are shown
+as a warning instead. A doctor writes a prescription — medicines as
+line items (medicine, dose, timing, duration) linked to the patient,
+the prescribing doctor and optionally one appointment — and the
+pharmacy dispenses it, item by item or whole; a prescription is
+``Active`` until every item is dispensed, then ``Dispensed``. Admin
+discharges anyone and prescribes for anyone; a Doctor only
+discharges/prescribes their OWN patients (an appointment under their
+linked doctor) and never dispenses; a Receptionist cannot discharge
+or prescribe but CAN dispense and view the records.
 """
 
 import csv
@@ -111,6 +126,7 @@ from availability import (Availability, WEEKDAY_NAMES, minutes_to_time,
                           time_to_minutes, weekday_name)
 from billing import Billing
 from database import Database
+from discharge import DischargeStore
 from notifications import Notifications
 from pdf_export import report_pdf
 from status_history import StatusHistory
@@ -527,6 +543,11 @@ class Hospital:
         # (same file when a db is given, pure in-memory otherwise —
         # see notifications.py). Database.save() never touches them.
         self.notifications = Notifications(db_path)
+        # Step 13: discharges + prescriptions live in their own
+        # store (same file when a db is given, pure in-memory
+        # otherwise — see discharge.py). Database.save() never
+        # touches them.
+        self.discharge = DischargeStore(db_path)
         if self.db is not None:
             self.db.load(self)
 
@@ -707,6 +728,204 @@ class Hospital:
                 "notes_removed": notes_count,
                 "appointments_removed": removed_tokens,
                 "beds_freed": freed_beds}
+
+    # ------------------------------------------------ Step 13: discharge + prescriptions
+    def patient_bed(self, pid):
+        """The 1-based bed number a patient occupies, or None."""
+        for i, b in enumerate(self.beds):
+            if b == pid:
+                return i + 1
+        return None
+
+    def _patient_has_appointment_with(self, pid, doctor_id):
+        """True when the patient has ANY appointment row in this
+        doctor's queue (any status) — the "own patient" test for a
+        Doctor user (see discharge_patient / create_prescription)."""
+        doc = self.doctors_map.get(str(doctor_id or "").upper())
+        if not doc:
+            return False
+        return any(row[3] == pid for row in doc["queue"].heap)
+
+    def unpaid_bills_for_patient(self, pid):
+        """Unpaid bills for one patient — {"count", "total"} (Rs).
+
+        Used for the discharge warning: unpaid bills never block a
+        discharge, they are only shown so the staff can see them.
+        """
+        unpaid = self.billing.list_bills(patient_id=pid, status="Unpaid")
+        return {"count": len(unpaid),
+                "total": sum(b["total"] for b in unpaid)}
+
+    def discharge_patient(self, pid, reason="", notes="",
+                          discharged_by="system", role="Admin",
+                          user_doctor_id=None):
+        """Discharge a patient.
+
+        Frees their bed at once (when they occupy one) and records
+        the discharge — date/time, bed, reason, notes, who did it —
+        in the discharges table, so it survives a restart. A patient
+        with no bed is discharged from care the same way (bed None,
+        nothing to free). The patient keeps their record, notes,
+        appointments, bills and prescriptions; only the bed is freed
+        and nothing else is removed — their active queue entries stay
+        exactly as they are.
+
+        Roles: Admin discharges anyone; a Doctor only discharges
+        their OWN patients (an appointment under their linked doctor
+        — a Doctor with no link may discharge anyone, the same rule
+        as appointment statuses); a Receptionist may not discharge
+        at all (PermissionError). Raises ValueError if the patient
+        does not exist.
+
+        Returns {"discharge", "bed_freed", "unpaid_bills",
+        "unpaid_total"} — the unpaid figures are a WARNING only,
+        they never block the discharge.
+        """
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        if role == "Doctor":
+            if user_doctor_id is not None and not \
+                    self._patient_has_appointment_with(pid, user_doctor_id):
+                raise PermissionError(
+                    "Doctors can only discharge their own patients.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot discharge patients.")
+        bed_no = self.patient_bed(pid)
+        if bed_no is not None:
+            self.beds[bed_no - 1] = 0
+        record = self.discharge.record_discharge(
+            pid, pat["name"], bed_no, reason, notes, discharged_by)
+        self._persist()
+        unpaid = self.unpaid_bills_for_patient(pid)
+        return {"discharge": record, "bed_freed": bed_no,
+                "unpaid_bills": unpaid["count"],
+                "unpaid_total": unpaid["total"]}
+
+    def discharge_history(self, pid):
+        """All discharges for one patient, NEWEST first.
+
+        Raises ValueError if the patient does not exist.
+        """
+        if pid not in self.patients_map:
+            raise ValueError("Patient not found.")
+        return self.discharge.discharge_history(pid)
+
+    def patient_discharge_status(self, pid):
+        """Discharge state for the patient page + the "Discharged"
+        marker in the patient list.
+
+        {"discharged": bool, "latest": record or None, "bed_no":
+        current bed or None, "unpaid_bills", "unpaid_total"}. A
+        patient counts as discharged when their LATEST event is a
+        discharge and they occupy no bed right now — assigning them
+        a bed again (a re-admission) clears the marker, even though
+        the discharge history stays on record. Unknown patients
+        report not discharged with no history.
+        """
+        if pid not in self.patients_map:
+            return {"discharged": False, "latest": None, "bed_no": None,
+                    "unpaid_bills": 0, "unpaid_total": 0}
+        latest = self.discharge.latest_discharge(pid)
+        bed_no = self.patient_bed(pid)
+        unpaid = self.unpaid_bills_for_patient(pid)
+        return {"discharged": latest is not None and bed_no is None,
+                "latest": latest, "bed_no": bed_no,
+                "unpaid_bills": unpaid["count"],
+                "unpaid_total": unpaid["total"]}
+
+    def create_prescription(self, pid, doctor_id, items, apt_id=None,
+                            prescribed_by=None, role="Admin",
+                            user_doctor_id=None):
+        """A doctor writes a prescription for a patient.
+
+        ``items`` is a list of medicine dicts (medicine, dose,
+        timing, duration, optional notes) — at least one is
+        required. The prescription is linked to the patient, the
+        prescribing doctor and, when given, one appointment (its APT
+        ID — "D1:N-1" works for rows booked before Step 8, like the
+        details page). Returns the stored prescription with items.
+
+        Roles: Admin prescribes for any patient under any doctor; a
+        Doctor only prescribes for their OWN patients (an appointment
+        under their linked doctor — and the prescription must be
+        under that same doctor; a Doctor with no link may prescribe
+        under any doctor); a Receptionist may not prescribe at all
+        (PermissionError). Raises ValueError for an unknown patient
+        / doctor / appointment or a bad medicine item.
+        """
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        doctor_id = str(doctor_id or "").strip().upper()
+        doc = self.doctors_map.get(doctor_id)
+        if not doc:
+            raise ValueError("Doctor not found.")
+        if apt_id:
+            apt_doc, appt = self.get_appointment_by_id(apt_id)
+            if apt_doc is None or appt is None:
+                raise ValueError("Appointment not found.")
+            if appt["patient_id"] != pid:
+                raise ValueError(
+                    "That appointment belongs to another patient.")
+        if role == "Doctor":
+            if user_doctor_id is not None \
+                    and user_doctor_id.upper() != doctor_id:
+                raise PermissionError(
+                    "Doctors can only write prescriptions as their own doctor.")
+            if user_doctor_id is not None and not \
+                    self._patient_has_appointment_with(pid, doctor_id):
+                raise PermissionError(
+                    "Doctors can only write prescriptions for their own patients.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot write prescriptions.")
+        return self.discharge.create_prescription(
+            pid, pat["name"], doc["id"], doc["name"], items,
+            apt_id=(str(apt_id).strip() if apt_id else None),
+            prescribed_by=prescribed_by)
+
+    def get_prescription(self, prescription_id):
+        """One prescription with its items, or None."""
+        return self.discharge.get_prescription(prescription_id)
+
+    def list_prescriptions(self, patient_id=None, doctor_id=None,
+                           role="Admin", user_doctor_id=None):
+        """Prescriptions, optionally filtered by patient / doctor.
+
+        A Doctor linked to one doctor only ever sees that doctor's
+        prescriptions, whatever they ask for (the same rule as
+        appointment lists). Unknown patients / doctors give an empty
+        list, not an error — the caller asked for a filter, not a
+        record.
+        """
+        if role == "Doctor" and user_doctor_id is not None:
+            doctor_id = user_doctor_id.upper()
+        if doctor_id is not None:
+            doctor_id = str(doctor_id).strip().upper()
+        return self.discharge.list_prescriptions(
+            patient_id=patient_id, doctor_id=doctor_id)
+
+    def dispense_prescription(self, prescription_id, dispensed_by="system",
+                              role="Admin", positions=None):
+        """Dispense a prescription at the pharmacy.
+
+        ``positions`` is a list of 0-based item positions to dispense
+        (None = every item not dispensed yet). When every item is
+        dispensed the prescription becomes ``Dispensed`` (with
+        who/when); a partial dispense leaves it ``Active`` with the
+        dispensed items marked. Admin and Receptionist may dispense;
+        a Doctor may not (PermissionError). Raises ValueError if the
+        prescription does not exist, is already fully dispensed, or
+        a position is invalid / already dispensed. Returns the
+        updated prescription.
+        """
+        if role not in ("Admin", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot dispense prescriptions.")
+        return self.discharge.dispense_prescription(
+            prescription_id, dispensed_by, positions=positions)
 
     def add_note(self, pid, note_text):
         p = self.patients_map.get(pid)
@@ -3394,6 +3613,218 @@ def delete_patient_menu(hosp):
     print(f"  Patient {removed['name']} (#{pid}) deleted.")
 
 
+def _print_prescription(rx):
+    """Print one prescription with its medicines (CLI view) — the
+    same facts the web print page shows: hospital, patient, doctor,
+    date, medicine table and the dispensed state of each item."""
+    print(f"  --- Prescription #{rx['id']} | {rx['date']} | {rx['status']} ---")
+    print(f"  City Care Hospital")
+    print(f"  Patient: {rx['patient_name']} (#{rx['patient_id']})")
+    print(f"  Doctor: {rx['doctor_name']} ({rx['doctor_id']})"
+          + (f" | Appointment {rx['apt_id']}" if rx.get("apt_id") else ""))
+    for i, item in enumerate(rx["items"], 1):
+        mark = " [dispensed]" if item["dispensed"] else ""
+        print(f"    {i}. {item['medicine']} — {item['dose']} — "
+              f"{item['timing']} — {item['duration']}"
+              + (f" ({item['notes']})" if item.get("notes") else "")
+              + mark)
+    if rx["status"] == "Dispensed":
+        print(f"  Dispensed by {rx['dispensed_by']} on {rx['dispensed_at']}.")
+    print("  Doctor's signature: ____________________")
+
+
+def discharge_patient_menu(hosp, role, user):
+    """Discharge a patient (Step 13, menu 26) — with a confirmation
+    step that shows exactly what will happen.
+
+    The bed (when the patient occupies one) is freed at once and the
+    discharge is recorded. Unpaid bills are shown as a WARNING only —
+    they never block the discharge. A Doctor only discharges their
+    own patients; a Receptionist cannot discharge at all.
+    """
+    try:
+        pid = int(input("  Patient ID to discharge: "))
+    except ValueError:
+        return print("  Patient ID must be a number.")
+    pat = hosp.patients_map.get(pid)
+    if pat is None:
+        return print("  Patient not found.")
+    status = hosp.patient_discharge_status(pid)
+    print(f"  Discharge {pat['name']} (#{pid})?")
+    if status["bed_no"] is not None:
+        print(f"    - bed {status['bed_no']} will be freed")
+    else:
+        print("    - no bed occupied (discharge from care)")
+    if status["unpaid_bills"]:
+        print(f"    - WARNING: {status['unpaid_bills']} unpaid bill(s),"
+              f" Rs {status['unpaid_total']} still owed"
+              " (discharge is NOT blocked, but collect it).")
+    else:
+        print("    - no unpaid bills")
+    print("    - record, notes, appointments, bills and prescriptions"
+          " are KEPT.")
+    history = hosp.discharge_history(pid)
+    if history:
+        print(f"    - already discharged {len(history)} time(s) before"
+              f" (latest {history[0]['discharged_at']}).")
+    reason = input("  Reason (optional): ").strip()
+    notes = input("  Notes (optional): ").strip()
+    if input("  Type YES to confirm: ").strip().upper() != "YES":
+        return print("  Cancelled — patient NOT discharged.")
+    try:
+        result = hosp.discharge_patient(
+            pid, reason=reason, notes=notes,
+            discharged_by=user["username"], role=role,
+            user_doctor_id=user.get("doctor_id"))
+    except (ValueError, PermissionError) as exc:
+        return print(f"  {exc}")
+    rec = result["discharge"]
+    print(f"  Discharged: {pat['name']} (#{pid}) at {rec['discharged_at']}."
+          + (f" Bed {result['bed_freed']} freed."
+             if result["bed_freed"] is not None else " No bed to free."))
+
+
+def prescriptions_menu(hosp, role, user):
+    """Prescriptions (Step 13, menu 27): view a patient's
+    prescriptions, write a new one, dispense one at the pharmacy,
+    or print one.
+
+    Writing is Admin + Doctor (a Doctor only for their own
+    patients, under their own doctor); dispensing is Admin +
+    Receptionist; viewing is every role — a Doctor linked to one
+    doctor only ever sees that doctor's prescriptions.
+    """
+    while True:
+        print("\n  --- Prescriptions ---")
+        print("  1. View a patient's prescriptions")
+        print("  2. Write a new prescription")
+        print("  3. Dispense a prescription (pharmacy)")
+        print("  4. Print a prescription")
+        print("  5. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "5":
+            return
+        if opt not in ("1", "2", "3", "4"):
+            print("  Pick 1-5.")
+            continue
+        if opt == "1":
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            rows = hosp.list_prescriptions(
+                patient_id=pid, role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if not rows:
+                print("  No prescriptions for this patient.")
+                continue
+            for rx in rows:
+                _print_prescription(rx)
+        elif opt == "2":
+            if not can(role, "write_prescription"):
+                print("  Only Admin and Doctors can write prescriptions.")
+                continue
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            doctor_id = user.get("doctor_id")
+            if role == "Doctor" and doctor_id:
+                print(f"  Prescribing as {doctor_id} (your doctor).")
+            else:
+                doctor_id = input("  Doctor ID: ").strip().upper()
+            apt_id = input("  Appointment ID (optional, e.g. APT-0001): "
+                           "").strip() or None
+            items = []
+            print("  Medicines (empty name = done):")
+            while True:
+                medicine = input("    Medicine name: ").strip()
+                if not medicine:
+                    break
+                dose = input("    Dose (e.g. 500mg): ").strip()
+                timing = input("    Timing (e.g. 3 times a day after food): "
+                               "").strip()
+                duration = input("    Duration (e.g. 5 days): ").strip()
+                notes = input("    Notes (optional): ").strip()
+                items.append({"medicine": medicine, "dose": dose,
+                              "timing": timing, "duration": duration,
+                              "notes": notes})
+            if not items:
+                print("  No medicines — prescription NOT written.")
+                continue
+            try:
+                rx = hosp.create_prescription(
+                    pid, doctor_id, items, apt_id=apt_id,
+                    prescribed_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Prescription #{rx['id']} written for "
+                  f"{rx['patient_name']} by {rx['doctor_name']}.")
+            _print_prescription(rx)
+        elif opt == "3":
+            if not can(role, "dispense_prescription"):
+                print("  Only Admin and Receptionist dispense prescriptions.")
+                continue
+            try:
+                rid = int(input("  Prescription ID: "))
+            except ValueError:
+                print("  Prescription ID must be a number.")
+                continue
+            rx = hosp.get_prescription(rid)
+            if rx is None:
+                print("  Prescription not found.")
+                continue
+            if rx["status"] == "Dispensed":
+                print("  This prescription has already been dispensed.")
+                continue
+            _print_prescription(rx)
+            pick = input("  Dispense which items? (all / numbers like 1,3): "
+                         "").strip().lower()
+            positions = None
+            if pick not in ("", "all"):
+                try:
+                    positions = [int(x) - 1
+                                 for x in pick.replace(",", " ").split()]
+                except ValueError:
+                    print("  Give item numbers like 1,3 — or 'all'.")
+                    continue
+            try:
+                updated = hosp.dispense_prescription(
+                    rid, dispensed_by=user["username"], role=role,
+                    positions=positions)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Prescription #{rid} is now {updated['status']} "
+                  f"({updated['dispensed_count']}/{updated['total_items']}"
+                  " items dispensed).")
+        elif opt == "4":
+            try:
+                rid = int(input("  Prescription ID: "))
+            except ValueError:
+                print("  Prescription ID must be a number.")
+                continue
+            rx = hosp.get_prescription(rid)
+            if rx is None:
+                print("  Prescription not found.")
+                continue
+            if role == "Doctor" and user.get("doctor_id") \
+                    and user["doctor_id"].upper() != rx["doctor_id"]:
+                print("  Doctors can only print their own prescriptions.")
+                continue
+            _print_prescription(rx)
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -3436,6 +3867,8 @@ MENU = [
     ("23", "Availability", "view_availability"),  # Step 11: doctor availability
     ("24", "Leave & Holidays", "view_availability"),  # Step 11: leave + holidays
     ("25", "Notifications", "view"),  # Step 12: in-app notifications
+    ("26", "Discharge Patient", "discharge_patient"),  # Step 13: discharge
+    ("27", "Prescriptions", "view_prescriptions"),  # Step 13: prescriptions
 ]
 
 
@@ -3524,6 +3957,10 @@ def main():
             leave_holidays_menu(hosp, role, user)
         elif choice == "25":
             notifications_menu(hosp, role, user)
+        elif choice == "26":
+            discharge_patient_menu(hosp, role, user)
+        elif choice == "27":
+            prescriptions_menu(hosp, role, user)
 
 
 if __name__ == "__main__":
