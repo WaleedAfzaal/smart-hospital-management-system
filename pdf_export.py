@@ -292,6 +292,18 @@ def report_pdf(report):
         _text(f"Current admissions: {opd['admissions_current']}")
         _text(f"Beds occupied: {opd['beds_occupied']} / "
               f"{opd['beds_total']} ({opd['bed_occupancy_pct']}%)")
+    # Step 16: the staff figures right now, when the report
+    # carries them (older reports have no "staff").
+    if report.get("staff"):
+        staff = report["staff"]
+        _heading("Staff")
+        _text(f"Total staff: {staff['total']}")
+        _text(f"Active staff: {staff['active']}")
+        _text(f"Staff on leave: {staff['on_leave']}")
+        _text(f"Staff who left: {staff['left']}")
+        for role_name in sorted(staff.get("per_role") or {}):
+            _text(f"Staff — {role_name}: "
+                  f"{staff['per_role'][role_name]}")
     _heading("By status")
     _table([("Status", _R_MARGIN, 20), ("Count", 300, 8)],
            [[s, str(report["by_status"][s])] for s in

@@ -188,6 +188,18 @@ frees the bed. The patient detail also carries ``opd_visits`` and
 ``ipd_admissions``, and the analytics report carries an "opd_ipd"
 block (today's OPD visits by status, current admissions, bed
 occupancy %) that the CSV and PDF exports include too.
+
+Step 16 (Staff Management): ``GET /api/staff`` lists the
+non-doctor staff (``?q=`` search by name or notes, ``?role=``,
+``?shift=``, ``?status=``, ``?department=``) and ``GET
+/api/staff/<id>`` returns one; ``POST /api/staff`` adds a member
+and ``POST /api/staff/<id>`` edits one (only the given fields
+change), while ``DELETE /api/staff/<id>`` removes one — all three
+are Admin only (a Doctor or Receptionist gets 403; deleting a
+staff member never touches patients, doctors, appointments or
+bills). The analytics report carries a "staff" block (total /
+active / on leave / left + per-role counts) that the CSV and PDF
+exports include too.
 """
 
 import argparse
@@ -210,6 +222,7 @@ from hospital import (APPOINTMENT_TYPES, BOOKING_STATUSES, DEFAULT_DB_PATH,
 from notifications import NOTIFICATION_TYPES
 from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES
 from pdf_export import appointments_pdf, report_pdf
+from staff import STAFF_ROLES, STAFF_SHIFTS, STAFF_STATUSES
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 HOST = "127.0.0.1"
@@ -929,6 +942,62 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "occupied": sum(1 for b in beds if not b["free"]),
                     "total": len(beds),
                 })
+
+            # ---- Step 16: staff list (the Staff Management view).
+            # ?q= (name or notes), ?role=, ?shift=, ?status=,
+            # ?department=. A bad filter value is a 400 with a plain
+            # message; viewing is every role.
+            if path == "/api/staff":
+                staff_role = query.get("role", [None])[0]
+                if staff_role not in (None, "") \
+                        and staff_role not in STAFF_ROLES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Role must be one of: "
+                         + ", ".join(STAFF_ROLES) + "."}, 400)
+                shift = query.get("shift", [None])[0]
+                if shift not in (None, "") \
+                        and shift not in STAFF_SHIFTS:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Shift must be one of: "
+                         + ", ".join(STAFF_SHIFTS) + "."}, 400)
+                status = query.get("status", [None])[0]
+                if status not in (None, "") \
+                        and status not in STAFF_STATUSES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Status must be one of: "
+                         + ", ".join(STAFF_STATUSES) + "."}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "staff": hospital.list_staff(
+                        role=staff_role or None,
+                        shift=shift or None,
+                        status=status or None,
+                        department=query.get("department", [None])[0],
+                        q=query.get("q", [None])[0]),
+                    "summary": hospital.staff_summary(),
+                })
+
+            # ---- Step 16: one staff member.
+            if path.startswith("/api/staff/"):
+                raw = path.removeprefix("/api/staff/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    sid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Staff ID must be a number."}, 400)
+                member = hospital.get_staff(sid)
+                if member is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Staff member not found."},
+                        404)
+                return self._send_json({"ok": True, "staff": member})
 
             if path.startswith("/api/patients/"):
                 raw = path.removeprefix("/api/patients/").strip("/")
@@ -2062,6 +2131,152 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "ipd_admission": adm,
                 })
 
+            # ---- Step 16: add a staff member. Body: {name, role,
+            # phone?, shift?, department?, joining_date?, salary?,
+            # notes?}. Admin only (a Doctor or Receptionist gets
+            # 403); the store validates the name, role, shift, date
+            # and salary.
+            if path == "/api/staff":
+                if not can(role, "manage_staff"):
+                    return self._forbidden(role)
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Staff name is required."}, 400)
+                staff_role = str(data.get("role", "")).strip()
+                if staff_role not in STAFF_ROLES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Role must be one of: "
+                         + ", ".join(STAFF_ROLES) + "."}, 400)
+                shift = str(data.get("shift", "")).strip() or "Morning"
+                if shift not in STAFF_SHIFTS:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Shift must be one of: "
+                         + ", ".join(STAFF_SHIFTS) + "."}, 400)
+                salary = 0
+                if data.get("salary") not in (None, ""):
+                    raw_salary = data.get("salary")
+                    if isinstance(raw_salary, float) \
+                            and not raw_salary.is_integer():
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Salary must be a whole number of"
+                             " rupees."}, 400)
+                    salary = _parse_int(raw_salary)
+                    if salary is None or salary < 0:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Salary must be a whole number of"
+                             " rupees (0 or more)."}, 400)
+                try:
+                    member = hospital.add_staff(
+                        name, staff_role,
+                        phone=str(data.get("phone", "")).strip(),
+                        shift=shift,
+                        department=str(
+                            data.get("department", "")).strip(),
+                        joining_date=data.get("joining_date") or None,
+                        salary=salary,
+                        notes=str(data.get("notes", "")).strip(),
+                        created_by=self._user["username"],
+                        user_role=role)
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Staff #{member['id']} added — "
+                               f"{member['name']} ({member['role']}, "
+                               f"{member['shift']}).",
+                    "staff": member,
+                })
+
+            # ---- Step 16: edit a staff member. Body: any of {name,
+            # role, phone, shift, department, joining_date, salary,
+            # status, notes} — only the given fields change, the ID
+            # never changes. Admin only.
+            if path.startswith("/api/staff/"):
+                if not can(role, "manage_staff"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/staff/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    sid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Staff ID must be a number."}, 400)
+                if hospital.get_staff(sid) is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Staff member not found."},
+                        404)
+                fields = {}
+                for key in ("name", "role", "phone", "shift",
+                            "department", "joining_date", "status",
+                            "notes"):
+                    if key in data and data[key] is not None:
+                        fields[key] = data[key]
+                if "role" in fields \
+                        and str(fields["role"]).strip() not in STAFF_ROLES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Role must be one of: "
+                         + ", ".join(STAFF_ROLES) + "."}, 400)
+                if "shift" in fields \
+                        and str(fields["shift"]).strip() \
+                        not in STAFF_SHIFTS:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Shift must be one of: "
+                         + ", ".join(STAFF_SHIFTS) + "."}, 400)
+                if "status" in fields \
+                        and str(fields["status"]).strip() \
+                        not in STAFF_STATUSES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Status must be one of: "
+                         + ", ".join(STAFF_STATUSES) + "."}, 400)
+                if "salary" in data and data["salary"] is not None:
+                    raw_salary = data["salary"]
+                    if isinstance(raw_salary, float) \
+                            and not raw_salary.is_integer():
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Salary must be a whole number of"
+                             " rupees."}, 400)
+                    salary = _parse_int(raw_salary)
+                    if salary is None or salary < 0:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Salary must be a whole number of"
+                             " rupees (0 or more)."}, 400)
+                    fields["salary"] = salary
+                if not fields:
+                    return self._send_json(
+                        {"ok": False, "error": "Nothing to change."}, 400)
+                try:
+                    member = hospital.update_staff(
+                        sid, user_role=role, **fields)
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Staff #{sid} updated.",
+                    "staff": member,
+                })
+
             # ---- Edit Patient (Step 5): POST /api/patients/<id> with
             # any of {name, age, problem} — only the given fields
             # change, the ID never changes. Admin + Receptionist only.
@@ -2806,6 +3021,35 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 return self._send_json({
                     "ok": True,
                     "message": f"Lab test #{tid} deleted.",
+                })
+            # ---- Step 16: delete a staff member (Admin only).
+            # The dashboard asks for confirmation before calling
+            # this — the server itself just deletes that one record:
+            # patients, doctors, appointments and bills are never
+            # touched.
+            if path.startswith("/api/staff/"):
+                if not can(user["role"], "manage_staff"):
+                    return self._forbidden(user["role"])
+                raw = path.removeprefix("/api/staff/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    sid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Staff ID must be a number."}, 400)
+                removed = hospital.delete_staff(sid,
+                                                user_role=user["role"])
+                if removed is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Staff member not found."},
+                        404)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Staff #{sid} ({removed['name']})"
+                               " deleted.",
                 })
             if path.startswith("/api/patients/"):
                 if not can(user["role"], "delete_patient"):

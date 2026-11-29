@@ -134,6 +134,13 @@ PERMISSIONS = {
     "cancel_opd_visit": {"Admin", "Doctor", "Receptionist"},
     "bill_opd_visit": {"Admin", "Receptionist"},
     "admit_patient": {"Admin", "Receptionist"},
+    # Step 16 (Staff Management): viewing is every role; adding,
+    # editing, changing status and deleting is Admin only (the
+    # dashboard asks for confirmation before deleting, and deleting
+    # a staff member never touches patients, doctors, appointments
+    # or bills).
+    "view_staff": {"Admin", "Doctor", "Receptionist"},
+    "manage_staff": {"Admin"},
     "view_lab": {"Admin", "Doctor", "Receptionist"},
 }
 

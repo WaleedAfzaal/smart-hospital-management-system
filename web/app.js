@@ -360,6 +360,7 @@ function openOp(op) {
     "notifications": renderNotifications,
     "lab": renderLab,
     "opd-ipd": renderOpdIpd,
+    "staff": renderStaff,
   })[op]();
 }
 
@@ -399,8 +400,7 @@ const NAV = [
   { key: "lab", label: "Laboratory Management", icon: "flask", op: "lab" },
   { key: "pharmacy", label: "Pharmacy Management", icon: "pill", op: "pharmacy" },
   { key: "billing", label: "Billing & Payments", icon: "bill", op: "billing" },
-  { key: "staff", label: "Staff Management", icon: "staff", soon: true,
-    note: "Staff Management is part of the plan and comes in a later step. Login accounts are managed under Settings → Users (Admin only)." },
+  { key: "staff", label: "Staff Management", icon: "staff", op: "staff" },
   { key: "records", label: "Medical Records", icon: "record", soon: true,
     note: "Medical Records is part of the plan and comes in a later step. A patient's notes already live on their patient card — use Find Patient under Patient Management to read them." },
   { key: "reports", label: "Reports & Analytics", icon: "chart", op: "reports" },
@@ -1515,6 +1515,189 @@ async function renderOpdIpd() {
   };
   loadVisits();
   loadAdmissions();
+}
+
+/* Step 16: the full Staff Management view — the non-doctor staff
+   (doctors live under Doctor Management). The sidebar "Soon" badge
+   for Staff is gone: this view is real. Adding, editing and
+   deleting is Admin only; Doctors and Receptionists only view. */
+async function renderStaff() {
+  const canManage = currentUser && currentUser.role === "Admin";
+  const ROLES = ["Nurse", "Receptionist", "Pharmacist", "Lab Technician",
+                 "Ward Boy", "Accountant", "Cleaner", "Security", "Other"];
+  const SHIFTS = ["Morning", "Evening", "Night", "Rotating"];
+  const STATUSES = ["Active", "On Leave", "Left"];
+  const DEPARTMENTS = ["OPD", "Emergency", "ICU", "General Ward",
+                       "Pharmacy", "Lab"];
+  body.innerHTML = `
+    <div id="staff-summary"><p class="muted">Loading staff…</p></div>
+    <div id="staff-list"><p class="muted">Loading staff list…</p></div>`;
+  const loadStaff = async (q = "", role = "", shift = "", status = "",
+                           department = "") => {
+    const box = document.getElementById("staff-list");
+    if (!box) return;
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (role) params.set("role", role);
+    if (shift) params.set("shift", shift);
+    if (status) params.set("status", status);
+    if (department) params.set("department", department);
+    const res = await api(`/api/staff?${params.toString()}`);
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const rows = res.staff || [];
+    const summary = res.summary || {};
+    const sumBox = document.getElementById("staff-summary");
+    if (sumBox) {
+      sumBox.innerHTML = `
+        <div class="stat-row">
+          <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Total Staff</span><span class="stat-num">${summary.total || 0}</span></div></div>
+          <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Active</span><span class="stat-num">${summary.active || 0}</span></div></div>
+          <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">On Leave</span><span class="stat-num">${summary.on_leave || 0}</span></div></div>
+          <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Left</span><span class="stat-num">${summary.left || 0}</span></div></div>
+        </div>
+        ${summary.per_role ? `<p class="muted" style="margin:6px 0 0">${Object.keys(summary.per_role).sort().map((r) => `${esc(r)}: ${summary.per_role[r]}`).join(" · ")}</p>` : ""}`;
+    }
+    box.innerHTML = `
+      <h3 style="margin:14px 0 8px">Staff (${rows.length})</h3>
+      <div class="field-row" style="margin-bottom:12px">
+        <input type="text" id="staff-q" placeholder="Search name or notes…" value="${esc(q)}" style="flex:1">
+        <select id="staff-role" style="flex:1">
+          <option value="">All roles</option>
+          ${ROLES.map((r) => `<option value="${r}"${role === r ? " selected" : ""}>${r}</option>`).join("")}
+        </select>
+        <select id="staff-shift" style="flex:1">
+          <option value="">All shifts</option>
+          ${SHIFTS.map((s) => `<option value="${s}"${shift === s ? " selected" : ""}>${s}</option>`).join("")}
+        </select>
+        <select id="staff-status" style="flex:1">
+          <option value="">All statuses</option>
+          ${STATUSES.map((s) => `<option value="${s}"${status === s ? " selected" : ""}>${s}</option>`).join("")}
+        </select>
+        <select id="staff-department" style="flex:1">
+          <option value="">All departments</option>
+          ${DEPARTMENTS.map((d) => `<option value="${d}"${department === d ? " selected" : ""}>${d}</option>`).join("")}
+        </select>
+        <button type="button" id="staff-filter" class="btn btn-primary">Filter</button>
+      </div>
+      ${rows.length ? `<table class="tbl"><thead><tr>
+        <th>ID</th><th>Name</th><th>Role</th><th>Phone</th><th>Shift</th><th>Department</th><th>Joined</th><th>Salary</th><th>Status</th>
+        ${canManage ? `<th>Actions</th>` : ""}
+      </tr></thead><tbody>
+      ${rows.map((m) => `<tr><td>#${m.id}</td><td>${esc(m.name)}</td><td>${esc(m.role)}</td>
+        <td>${esc(m.phone || "—")}</td><td>${esc(m.shift)}</td><td>${esc(m.department || "—")}</td>
+        <td>${esc(m.joining_date || "—")}</td><td>${m.salary ? `Rs ${m.salary}` : "—"}</td><td>${esc(m.status)}</td>
+        ${canManage ? `<td><div class="btn-row">
+          <button type="button" class="btn btn-ghost" data-staff-edit="${m.id}">Edit</button>
+          <button type="button" class="btn btn-ghost" data-staff-status="${m.id}" data-staff-current="${esc(m.status)}">Status</button>
+          <button type="button" class="btn btn-danger" data-staff-del="${m.id}" data-staff-name="${esc(m.name)}">Delete</button>
+        </div></td>` : ""}
+      </tr>`).join("")}
+      </tbody></table>` : `<p class="muted">No staff found — Admin adds the first member below.</p>`}
+      ${canManage ? `
+      <form class="form-grid" id="f-staff" style="margin-top:12px">
+        <h3>Add Staff Member</h3>
+        <div class="field"><label>Full name</label>
+          <input type="text" name="name" placeholder="e.g. Sana Malik" required></div>
+        <div class="field-row">
+          <div class="field"><label>Role</label>
+            <select name="role">
+              ${ROLES.map((r) => `<option>${r}</option>`).join("")}
+            </select></div>
+          <div class="field"><label>Phone (optional)</label>
+            <input type="text" name="phone" placeholder="e.g. 0300-1234567"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>Shift</label>
+            <select name="shift">
+              ${SHIFTS.map((s) => `<option>${s}</option>`).join("")}
+            </select></div>
+          <div class="field"><label>Department / ward (optional)</label>
+            <input type="text" name="department" list="staff-dept-list" placeholder="e.g. ICU">
+            <datalist id="staff-dept-list">
+              ${DEPARTMENTS.map((d) => `<option value="${d}">`).join("")}
+            </datalist></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>Joining date (blank = today)</label>
+            <input type="date" name="joining_date"></div>
+          <div class="field"><label>Monthly salary in Rs (blank = 0)</label>
+            <input type="number" name="salary" min="0" value="0"></div>
+        </div>
+        <div class="field"><label>Notes (optional)</label>
+          <input type="text" name="notes"></div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Add Staff Member</button></div>
+      </form>` : ""}`;
+    const reload = () => loadStaff(
+      document.getElementById("staff-q") ? document.getElementById("staff-q").value : "",
+      document.getElementById("staff-role") ? document.getElementById("staff-role").value : "",
+      document.getElementById("staff-shift") ? document.getElementById("staff-shift").value : "",
+      document.getElementById("staff-status") ? document.getElementById("staff-status").value : "",
+      document.getElementById("staff-department") ? document.getElementById("staff-department").value : "");
+    document.getElementById("staff-filter").addEventListener("click", reload);
+    box.querySelectorAll("[data-staff-del]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        if (!confirm(`Delete staff member #${b.dataset.staffDel} (${b.dataset.staffName})?\n\nOnly that record goes away — patients, doctors, appointments and bills are never touched.`)) return;
+        const r = await api(`/api/staff/${b.dataset.staffDel}`, "DELETE");
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) reload();
+      });
+    });
+    box.querySelectorAll("[data-staff-status]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const status = prompt(`New status for staff #${b.dataset.staffStatus} (current: ${b.dataset.staffCurrent}):\n\nActive / On Leave / Left`, b.dataset.staffCurrent);
+        if (status === null) return;
+        const r = await api(`/api/staff/${b.dataset.staffStatus}`, "POST", { status: status.trim() });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) reload();
+      });
+    });
+    box.querySelectorAll("[data-staff-edit]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = prompt("New name (blank keeps it):", "");
+        if (name === null) return;
+        const phone = prompt("New phone (blank keeps it):", "");
+        if (phone === null) return;
+        const shift = prompt("New shift — Morning / Evening / Night / Rotating (blank keeps it):", "");
+        if (shift === null) return;
+        const department = prompt("New department / ward (blank keeps it):", "");
+        if (department === null) return;
+        const salaryRaw = prompt("New monthly salary in Rs (blank keeps it):", "");
+        if (salaryRaw === null) return;
+        const body = {};
+        if (name.trim()) body.name = name.trim();
+        if (phone.trim()) body.phone = phone.trim();
+        if (shift.trim()) body.shift = shift.trim();
+        if (department.trim()) body.department = department.trim();
+        if (salaryRaw.trim()) body.salary = Number(salaryRaw.trim());
+        if (!Object.keys(body).length) { toast("Nothing to change.", true); return; }
+        const r = await api(`/api/staff/${b.dataset.staffEdit}`, "POST", body);
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) reload();
+      });
+    });
+    const form = box.querySelector("#f-staff");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const r = await api("/api/staff", "POST", {
+          name: f.get("name"), role: f.get("role"),
+          phone: (f.get("phone") || "").trim(),
+          shift: f.get("shift"),
+          department: (f.get("department") || "").trim(),
+          joining_date: (f.get("joining_date") || "").trim() || null,
+          salary: Number(f.get("salary") || 0),
+          notes: (f.get("notes") || "").trim(),
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) reload();
+      });
+    }
+  };
+  loadStaff();
 }
 
 function renderFindPatient(msg = "", ok = true) {
@@ -3231,6 +3414,9 @@ async function renderReports() {
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">OPD Visits Completed</span><span class="stat-num">${r.opd_ipd.opd_completed}</span></div></div>
       <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">OPD Waiting / In Consultation</span><span class="stat-num">${r.opd_ipd.opd_waiting} / ${r.opd_ipd.opd_in_consultation}</span></div></div>
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Current Admissions / Bed Occupancy</span><span class="stat-num">${r.opd_ipd.admissions_current} / ${r.opd_ipd.bed_occupancy_pct}%</span></div></div>` : ""}
+      ${r.staff ? `
+      <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Total Staff</span><span class="stat-num">${r.staff.total}</span></div></div>
+      <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Active Staff / On Leave</span><span class="stat-num">${r.staff.active} / ${r.staff.on_leave}</span></div></div>` : ""}
     </div>
     <div class="btn-row" style="margin-bottom:14px">
       <a class="btn btn-ghost" href="/api/reports/analytics.csv?${qs}" style="text-decoration:none">Export CSV ↓</a>

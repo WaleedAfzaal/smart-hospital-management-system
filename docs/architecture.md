@@ -326,10 +326,11 @@ doctor also joins the shift rotation.
   users under Settings). Departments is a real view (specializations
   with doctor/appointment counts — departments come from doctor
   specializations, there is no separate Departments module yet).
-  OPD/IPD, Staff Management and Medical Records are still marked
-  "Soon" and open an honest note instead of a dead page. Laboratory
-  is real since Step 14 (catalogue, orders, results — see the
-  "Laboratory Management — Step 14" section below).
+  Only Medical Records is still marked "Soon" and opens an honest
+  note instead of a dead page. Laboratory is real since Step 14
+  (catalogue, orders, results — see the "Laboratory Management —
+  Step 14" section below), OPD/IPD is real since Step 15, and Staff
+  Management is real since Step 16.
   Settings is real (hospital info, theme, change password, users for
   Admin). Charts are inline SVG drawn in vanilla JS — no CDN, the
   page works offline.
@@ -745,6 +746,46 @@ doctor also joins the shift rotation.
   lab revenue as stat cards. **CLI:** menu 28. Laboratory.
 - Tests: `tests/test_laboratory.py` (core + API — see the Step 14
   count in `ideas.md`).
+
+## Staff Management — Step 16 (`staff.py` + `hospital.py` + `auth.py` + `server.py` + `web/` + `pdf_export.py`)
+
+- **Store:** `staff.py` (`StaffStore`, same shape as `laboratory.py`
+  — one persistent sqlite connection + lock, in-memory when no db
+  path): table `staff` (id, name, role, phone, shift, department,
+  joining_date, salary, status, notes, created_by, created_at,
+  updated_at). Roles: Nurse / Receptionist / Pharmacist / Lab
+  Technician / Ward Boy / Accountant / Cleaner / Security / Other;
+  shifts: Morning / Evening / Night / Rotating (a plain field, NOT
+  the doctor shift-rotation system); statuses: Active / On Leave /
+  Left. A member who Left keeps the record for history but no longer
+  counts as active staff.
+- **Flow:** add (name + valid role required; shift, joining date
+  YYYY-MM-DD with blank meaning today, and salary as a whole number
+  of rupees, 0 = not set, all validated), edit (only the given
+  fields change, the ID never changes), change status, delete
+  (Admin only, with a YES confirmation in the CLI and a confirm
+  dialog in the dashboard — deleting a staff member removes only
+  that record, never patients, doctors, appointments or bills).
+  Search by part of the name or notes (case-insensitive) + filters
+  by role / shift / status / department.
+- **Roles:** Admin manages everything; a Doctor or Receptionist
+  only views (unauthenticated API calls get 401, disallowed roles
+  403, unknown staff id 404, bad values 400).
+- **API:** `GET /api/staff` (`?q=`, `?role=`, `?shift=`, `?status=`,
+  `?department=` — the response also carries a `summary`), `GET
+  /api/staff/<id>`, `POST /api/staff`, `POST /api/staff/<id>`,
+  `DELETE /api/staff/<id>`. The analytics report carries a `staff`
+  block (total / active / on leave / left + per-role counts) that
+  the CSV and PDF exports include too.
+- **Frontend:** the sidebar Staff entry is real (the "Soon" badge
+  is gone; only Medical Records stays "Soon") — staff list with
+  search + role/shift/status/department filters, an add form, and
+  Edit / Status / Delete buttons (Admin only), plus a summary
+  (total, active, on leave, left, per-role counts). Reports show
+  the staff figures as stat cards. **CLI:** menu 30. Staff
+  Management.
+- Tests: `tests/test_staff.py` (core + API — see the Step 16 count
+  in `ideas.md`).
 
 ## Server (`server.py`)
 

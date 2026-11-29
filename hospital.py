@@ -148,6 +148,7 @@ from laboratory import LAB_CATEGORIES, LAB_ORDER_STATUSES, LabStore
 from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES, OPDIPDStore
 from notifications import Notifications
 from pdf_export import report_pdf
+from staff import STAFF_ROLES, STAFF_SHIFTS, STAFF_STATUSES, StaffStore
 from status_history import StatusHistory
 
 # Step 6: appointment statuses. "Pending" is the default for a new
@@ -576,6 +577,10 @@ class Hospital:
         # otherwise — see opd_ipd.py). Database.save() never
         # touches them.
         self.opd_ipd = OPDIPDStore(db_path)
+        # Step 16: non-doctor staff live in their own store (same
+        # file when a db is given, pure in-memory otherwise — see
+        # staff.py). Database.save() never touches them.
+        self.staff = StaffStore(db_path)
         if self.db is not None:
             self.db.load(self)
 
@@ -1522,6 +1527,73 @@ class Hospital:
                 100 * occupied / self.NUM_BEDS, 1) if self.NUM_BEDS else 0,
         }
 
+    # ------------------------------------------------ Step 16: Staff
+    def add_staff(self, name, role, phone="", shift="Morning",
+                  department="", joining_date=None, salary=0, notes="",
+                  created_by="system", user_role="Admin"):
+        """Add a non-doctor staff member (Nurse, Receptionist,
+        Pharmacist, Lab Technician, Ward Boy, Accountant, Cleaner,
+        Security, Other).
+
+        Admin only (PermissionError otherwise — a Doctor or
+        Receptionist may only VIEW staff). Raises ValueError for an
+        empty name, a bad role / shift / joining date or a negative
+        salary. Returns the stored record."""
+        if user_role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage staff.")
+        return self.staff.add_staff(
+            name, role, phone=phone, shift=shift, department=department,
+            joining_date=joining_date, salary=salary, notes=notes,
+            created_by=created_by)
+
+    def get_staff(self, staff_id):
+        """One staff record, or None."""
+        return self.staff.get_staff(staff_id)
+
+    def list_staff(self, role=None, shift=None, status=None,
+                   department=None, q=None):
+        """Staff, newest first, optionally filtered by role / shift
+        / status / department and a search string (part of the name
+        or the notes). Every role may read the list."""
+        return list(reversed(self.staff.list_staff(
+            role=role, shift=shift, status=status, department=department,
+            q=q)))
+
+    def update_staff(self, staff_id, user_role="Admin", **fields):
+        """Edit a staff record — only the given fields change, the
+        ID never changes. Admin only (PermissionError otherwise).
+        Raises ValueError for an unknown staff member or a bad
+        value. Returns the updated record."""
+        if user_role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage staff.")
+        return self.staff.update_staff(staff_id, **fields)
+
+    def set_staff_status(self, staff_id, status, user_role="Admin"):
+        """Change a staff member's status (Active / On Leave /
+        Left). Admin only. Returns the updated record."""
+        if user_role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage staff.")
+        return self.staff.set_status(staff_id, status)
+
+    def delete_staff(self, staff_id, user_role="Admin"):
+        """Delete a staff record — only that record goes away; it
+        never touches patients, doctors, appointments or bills.
+        Admin only (PermissionError otherwise). Returns the deleted
+        record, or None when there is no such staff member."""
+        if user_role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage staff.")
+        return self.staff.delete_staff(staff_id)
+
+    def staff_summary(self):
+        """Staff figures: total, active, on leave, left, and a
+        per-role count. Hospital-wide — never narrowed by doctor
+        or department."""
+        return self.staff.summary()
+
     def add_note(self, pid, note_text):
         p = self.patients_map.get(pid)
         if not p:
@@ -2361,6 +2433,9 @@ class Hospital:
                                        end.isoformat(),
                                        doctor_id=doctor_id,
                                        department=department)
+        # Step 16 (Staff): staff figures right now (hospital-wide —
+        # never narrowed by doctor or department).
+        staff = self.staff_summary()
         # Appointments per day in the range (the bar chart).
         per_day = []
         day = start
@@ -2384,7 +2459,7 @@ class Hospital:
             "per_doctor": per_doctor,
             "per_department": per_department,
             "revenue": revenue, "unpaid_total": unpaid_total,
-            "lab": lab, "opd_ipd": opd_ipd,
+            "lab": lab, "opd_ipd": opd_ipd, "staff": staff,
             "per_day": per_day,
             "cancelled_list": [a for a in rows
                                if a["status"] == "Cancelled"],
@@ -2446,6 +2521,16 @@ class Hospital:
                          f"{opd_ipd.get('beds_occupied', 0)}"
                          f" / {opd_ipd.get('beds_total', 0)}"
                          f" ({opd_ipd.get('bed_occupancy_pct', 0)}%)"])
+        writer.writerow([])
+        writer.writerow(["Staff"])
+        staff = report.get("staff") or {}
+        writer.writerow(["Total staff", staff.get("total", 0)])
+        writer.writerow(["Active staff", staff.get("active", 0)])
+        writer.writerow(["Staff on leave", staff.get("on_leave", 0)])
+        writer.writerow(["Staff who left", staff.get("left", 0)])
+        for role_name in sorted((staff.get("per_role") or {})):
+            writer.writerow([f"Staff — {role_name}",
+                             staff["per_role"][role_name]])
         writer.writerow([])
         writer.writerow(["By status"])
         writer.writerow(["Status", "Count"])
@@ -5000,6 +5085,214 @@ def opd_ipd_menu(hosp, role, user):
                 print("  No IPD admissions for this patient.")
 
 
+def _print_staff(m):
+    """One staff record as a single plain line."""
+    print(f"  #{m['id']} {m['name']} — {m['role']} "
+          f"({m['shift']}, {m['department'] or 'no department'}) — "
+          f"{m['status']}"
+          + (f" — Rs {m['salary']}/month" if m["salary"] else "")
+          + (f" — {m['phone']}" if m["phone"] else "")
+          + (f" — joined {m['joining_date']}" if m["joining_date"] else ""))
+
+
+def staff_menu(hosp, role, user):
+    """Staff Management (Step 16, menu 30): add staff, list /
+    search / filter staff, edit staff, change status, delete staff
+    (Admin only, with a YES confirmation), and the staff summary.
+
+    Viewing is every role; adding, editing, changing status and
+    deleting is Admin only. Deleting a staff member removes only
+    that record — never patients, doctors, appointments or bills.
+    """
+    while True:
+        print("\n  --- Staff Management ---")
+        print("  1. Add a staff member (Admin only)")
+        print("  2. List / search / filter staff")
+        print("  3. Edit a staff member (Admin only)")
+        print("  4. Change a staff member's status (Admin only)")
+        print("  5. Delete a staff member (Admin only)")
+        print("  6. Staff summary")
+        print("  7. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "7":
+            return
+        if opt not in ("1", "2", "3", "4", "5", "6"):
+            print("  Pick 1-7.")
+            continue
+        if opt == "1":
+            if not can(role, "manage_staff"):
+                print("  Only Admin can add staff.")
+                continue
+            name = input("  Full name: ").strip()
+            print("  Roles: " + ", ".join(STAFF_ROLES))
+            staff_role = input("  Role: ").strip()
+            phone = input("  Phone (optional): ").strip()
+            print("  Shifts: " + ", ".join(STAFF_SHIFTS))
+            shift = input("  Shift (blank = Morning): ").strip() or "Morning"
+            print("  Departments: " + ", ".join(STAFF_DEPARTMENTS)
+                  + " (or type another)")
+            department = input("  Department / ward (optional): ").strip()
+            joining = input("  Joining date YYYY-MM-DD "
+                            "(blank = today): ").strip() or None
+            salary_raw = input("  Monthly salary in Rs (blank = 0): "
+                               "").strip()
+            try:
+                salary = int(salary_raw) if salary_raw else 0
+            except ValueError:
+                print("  Salary must be a whole number of rupees.")
+                continue
+            notes = input("  Notes (optional): ").strip()
+            try:
+                member = hosp.add_staff(
+                    name, staff_role, phone=phone, shift=shift,
+                    department=department, joining_date=joining,
+                    salary=salary, notes=notes,
+                    created_by=user["username"], user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Staff #{member['id']} added — {member['name']} "
+                  f"({member['role']}, {member['shift']}, "
+                  f"{member['department'] or 'no department'}).")
+        elif opt == "2":
+            q = input("  Search name / notes (blank = all): ").strip() or None
+            print("  Roles: " + ", ".join(STAFF_ROLES))
+            staff_role = input("  Role filter (blank = all): ").strip() or None
+            print("  Shifts: " + ", ".join(STAFF_SHIFTS))
+            shift = input("  Shift filter (blank = all): ").strip() or None
+            print("  Statuses: " + ", ".join(STAFF_STATUSES))
+            status = input("  Status filter (blank = all): ").strip() or None
+            department = input("  Department filter (blank = all): "
+                               "").strip() or None
+            try:
+                rows = hosp.list_staff(
+                    role=staff_role, shift=shift, status=status,
+                    department=department, q=q)
+            except ValueError as exc:
+                print(f"  {exc}")
+                continue
+            if not rows:
+                print("  No staff found.")
+                continue
+            print(f"  {len(rows)} staff member(s):")
+            for m in rows:
+                _print_staff(m)
+        elif opt == "3":
+            if not can(role, "manage_staff"):
+                print("  Only Admin can edit staff.")
+                continue
+            try:
+                sid = int(input("  Staff ID: "))
+            except ValueError:
+                print("  Staff ID must be a number.")
+                continue
+            member = hosp.get_staff(sid)
+            if member is None:
+                print("  Staff member not found.")
+                continue
+            _print_staff(member)
+            print("  Leave a field blank to keep it as it is.")
+            name = input("  New name: ").strip()
+            print("  Roles: " + ", ".join(STAFF_ROLES))
+            staff_role = input("  New role: ").strip()
+            phone = input("  New phone: ").strip()
+            print("  Shifts: " + ", ".join(STAFF_SHIFTS))
+            shift = input("  New shift: ").strip()
+            department = input("  New department / ward: ").strip()
+            joining = input("  New joining date YYYY-MM-DD: ").strip()
+            salary_raw = input("  New monthly salary in Rs: ").strip()
+            notes = input("  New notes: ").strip()
+            fields = {}
+            if name:
+                fields["name"] = name
+            if staff_role:
+                fields["role"] = staff_role
+            if phone:
+                fields["phone"] = phone
+            if shift:
+                fields["shift"] = shift
+            if department:
+                fields["department"] = department
+            if joining:
+                fields["joining_date"] = joining
+            if salary_raw:
+                try:
+                    fields["salary"] = int(salary_raw)
+                except ValueError:
+                    print("  Salary must be a whole number of rupees.")
+                    continue
+            if notes:
+                fields["notes"] = notes
+            if not fields:
+                print("  Nothing to change.")
+                continue
+            try:
+                updated = hosp.update_staff(sid, user_role=role, **fields)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Staff #{sid} updated.")
+            _print_staff(updated)
+        elif opt == "4":
+            if not can(role, "manage_staff"):
+                print("  Only Admin can change staff status.")
+                continue
+            try:
+                sid = int(input("  Staff ID: "))
+            except ValueError:
+                print("  Staff ID must be a number.")
+                continue
+            member = hosp.get_staff(sid)
+            if member is None:
+                print("  Staff member not found.")
+                continue
+            _print_staff(member)
+            print("  Statuses: " + ", ".join(STAFF_STATUSES))
+            status = input("  New status: ").strip()
+            try:
+                updated = hosp.set_staff_status(sid, status,
+                                                user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Staff #{sid} is now {updated['status']}.")
+        elif opt == "5":
+            if not can(role, "manage_staff"):
+                print("  Only Admin can delete staff.")
+                continue
+            try:
+                sid = int(input("  Staff ID: "))
+            except ValueError:
+                print("  Staff ID must be a number.")
+                continue
+            member = hosp.get_staff(sid)
+            if member is None:
+                print("  Staff member not found.")
+                continue
+            _print_staff(member)
+            confirm = input("  Type YES to delete this staff member: "
+                            "").strip()
+            if confirm != "YES":
+                print("  Not deleted.")
+                continue
+            try:
+                removed = hosp.delete_staff(sid, user_role=role)
+            except PermissionError as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Staff #{sid} ({removed['name']}) deleted.")
+        elif opt == "6":
+            summary = hosp.staff_summary()
+            print(f"  Total staff: {summary['total']}")
+            print(f"  Active: {summary['active']} — On Leave: "
+                  f"{summary['on_leave']} — Left: {summary['left']}")
+            if summary["per_role"]:
+                print("  Per role:")
+                for role_name in sorted(summary["per_role"]):
+                    print(f"    {role_name}: "
+                          f"{summary['per_role'][role_name]}")
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -5046,6 +5339,7 @@ MENU = [
     ("27", "Prescriptions", "view_prescriptions"),  # Step 13: prescriptions
     ("28", "Laboratory", "view_lab"),  # Step 14: lab tests + orders
     ("29", "OPD / IPD", "view_opd_ipd"),  # Step 15: OPD visits + admissions
+    ("30", "Staff Management", "view_staff"),  # Step 16: non-doctor staff
 ]
 
 
@@ -5142,6 +5436,8 @@ def main():
             laboratory_menu(hosp, role, user)
         elif choice == "29":
             opd_ipd_menu(hosp, role, user)
+        elif choice == "30":
+            staff_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

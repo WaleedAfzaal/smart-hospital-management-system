@@ -397,6 +397,33 @@ the flag stays blank.
   from Completed orders, in the same period as the rest of the report
   — the CSV and PDF exports carry the same lab block.
 
+## Staff Management
+
+Doctors are managed separately under Doctor Management — **Staff**
+is the non-doctor hospital staff: Nurse, Receptionist, Pharmacist,
+Lab Technician, Ward Boy, Accountant, Cleaner, Security, or Other.
+Each record has a name, role, phone, shift (Morning / Evening /
+Night / Rotating), department / ward label (OPD, Emergency, ICU,
+General Ward, Pharmacy, Lab, or any other), joining date, monthly
+salary in rupees (0 = not set), status (Active / On Leave / Left)
+and notes. A member who Left keeps their record for history but no
+longer counts as active staff.
+
+- **CLI:** menu **30. Staff Management** (add staff, list / search /
+  filter staff, edit staff, change status, delete staff with a YES
+  confirmation, staff summary).
+- **Dashboard:** the sidebar **Staff Management** view (the "Soon"
+  badge is gone — only Medical Records is still "Soon") — the staff
+  list with search (name or notes) and filters (role, shift, status,
+  department), an add form, and Edit / Status / Delete buttons, plus
+  a summary (total, active, on leave, left, per-role counts).
+  Adding, editing and deleting is Admin only; Doctors and
+  Receptionists only view. Deleting a staff member removes only that
+  record — patients, doctors, appointments and bills are never
+  touched. **Reports & Analytics** shows the staff figures (total /
+  active / on leave / left + per-role counts) — the CSV and PDF
+  exports carry the same staff block.
+
 ## Quick Start
 
 1. Clone the repository:
