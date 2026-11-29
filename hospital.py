@@ -145,6 +145,7 @@ from billing import Billing
 from database import Database
 from discharge import DischargeStore
 from laboratory import LAB_CATEGORIES, LAB_ORDER_STATUSES, LabStore
+from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES, OPDIPDStore
 from notifications import Notifications
 from pdf_export import report_pdf
 from status_history import StatusHistory
@@ -570,6 +571,11 @@ class Hospital:
         # (same file when a db is given, pure in-memory otherwise —
         # see laboratory.py). Database.save() never touches them.
         self.lab = LabStore(db_path)
+        # Step 15: OPD visits + IPD admissions live in their own
+        # store (same file when a db is given, pure in-memory
+        # otherwise — see opd_ipd.py). Database.save() never
+        # touches them.
+        self.opd_ipd = OPDIPDStore(db_path)
         if self.db is not None:
             self.db.load(self)
 
@@ -742,6 +748,9 @@ class Hospital:
         freed_beds = [i + 1 for i, b in enumerate(self.beds) if b == pid]
         for bed_no in freed_beds:
             self.beds[bed_no - 1] = 0
+        # Step 15: close any open IPD admission, so no admission is
+        # left open for a patient who no longer exists.
+        self.opd_ipd.close_admission_for_patient(pid)
         self.patients_map.pop(pid)
         self.patients_list = [p for p in self.patients_list
                               if p["id"] != pid]
@@ -799,9 +808,12 @@ class Hospital:
         at all (PermissionError). Raises ValueError if the patient
         does not exist.
 
-        Returns {"discharge", "bed_freed", "unpaid_bills",
-        "unpaid_total"} — the unpaid figures are a WARNING only,
-        they never block the discharge.
+        Returns {"discharge", "bed_freed", "admission_closed",
+        "unpaid_bills", "unpaid_total"} — the unpaid figures are a
+        WARNING only, they never block the discharge.
+        Step 15: when the patient is currently admitted (IPD), the
+        discharge also closes that admission (with this discharge's
+        id on it) — "admission_closed" is the admission id, or None.
         """
         pat = self.patients_map.get(pid)
         if pat is None:
@@ -819,9 +831,17 @@ class Hospital:
             self.beds[bed_no - 1] = 0
         record = self.discharge.record_discharge(
             pid, pat["name"], bed_no, reason, notes, discharged_by)
+        # Step 15: discharging an admitted patient closes their IPD
+        # admission too (with this discharge's id on it) — the bed
+        # is already freed above. A patient with no admission gets
+        # nothing closed.
+        admission = self.opd_ipd.close_admission_for_patient(
+            pid, discharge_id=record["id"])
         self._persist()
         unpaid = self.unpaid_bills_for_patient(pid)
         return {"discharge": record, "bed_freed": bed_no,
+                "admission_closed": admission["id"]
+                if admission is not None else None,
                 "unpaid_bills": unpaid["count"],
                 "unpaid_total": unpaid["total"]}
 
@@ -1166,6 +1186,341 @@ class Hospital:
         return {"ordered": ordered, "collected": collected,
                 "completed": completed, "cancelled": cancelled,
                 "revenue": revenue}
+
+    # ------------------------------------------------ Step 15: OPD / IPD
+    def register_opd_visit(self, pid, doctor_id, reason, apt_id=None,
+                           appt_date=None, appt_time=None,
+                           created_by="system", role="Admin",
+                           user_doctor_id=None):
+        """Register a walk-in OPD visit — no bed, no appointment
+        needed (though it CAN be linked to an appointment by APT ID
+        when it comes from one).
+
+        The visit starts Waiting; the consultation fee is the
+        doctor's fee, frozen here so later fee changes never
+        rewrite it. The date defaults to today and the time is
+        optional (HH:MM, 24-hour — validated like appointments).
+
+        Roles: Admin and Receptionist register for anyone; a Doctor
+        only registers their OWN patients (an appointment under
+        their linked doctor — and the visit must be under that same
+        doctor; a Doctor with no link may register under any
+        doctor). Raises ValueError for an unknown patient / doctor /
+        appointment, a bad date/time or an empty reason. Returns
+        the stored visit.
+        """
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        doctor_id = str(doctor_id or "").strip().upper()
+        doc = self.doctors_map.get(doctor_id)
+        if not doc:
+            raise ValueError("Doctor not found.")
+        if apt_id:
+            apt_doc, appt = self.get_appointment_by_id(apt_id)
+            if apt_doc is None or appt is None:
+                raise ValueError("Appointment not found.")
+            if appt["patient_id"] != pid:
+                raise ValueError(
+                    "That appointment belongs to another patient.")
+        date_str, time_str = validate_appt_datetime(appt_date, appt_time)
+        if role == "Doctor":
+            if user_doctor_id is not None \
+                    and user_doctor_id.upper() != doctor_id:
+                raise PermissionError(
+                    "Doctors can only register OPD visits as their own doctor.")
+            if user_doctor_id is not None and not \
+                    self._patient_has_appointment_with(pid, doctor_id):
+                raise PermissionError(
+                    "Doctors can only register OPD visits for their own patients.")
+        elif role not in ("Admin", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot register OPD visits.")
+        return self.opd_ipd.register_visit(
+            pid, pat["name"], doc["id"], doc["name"], reason,
+            apt_id=(str(apt_id).strip() if apt_id else None),
+            date=date_str, time=time_str, fee=doc["fee"],
+            created_by=created_by)
+
+    def get_opd_visit(self, visit_id):
+        """One OPD visit, or None."""
+        return self.opd_ipd.get_visit(visit_id)
+
+    def list_opd_visits(self, patient_id=None, doctor_id=None,
+                        status=None, date=None, q=None, role="Admin",
+                        user_doctor_id=None):
+        """OPD visits, newest first, optionally filtered by patient /
+        doctor / status / date / a search string (patient name or
+        reason).
+
+        A Doctor linked to one doctor only ever sees that doctor's
+        visits, whatever they ask for (the same rule as appointment
+        lists, prescriptions and lab orders). Unknown patients /
+        doctors give an empty list, not an error — the caller asked
+        for a filter, not a record.
+        """
+        if role == "Doctor" and user_doctor_id is not None:
+            doctor_id = user_doctor_id.upper()
+        if doctor_id is not None:
+            doctor_id = str(doctor_id).strip().upper()
+        visits = self.opd_ipd.list_visits(
+            patient_id=patient_id, doctor_id=doctor_id, status=status,
+            date=date)
+        if q:
+            needle = str(q).strip().lower()
+            if needle:
+                visits = [v for v in visits
+                          if needle in (v["patient_name"] or "").lower()
+                          or needle in (v["reason"] or "").lower()]
+        return list(reversed(visits))
+
+    def _opd_visit_for_doctor(self, visit_id, role, user_doctor_id):
+        """The visit, after the Doctor-owns-it check — a Doctor
+        linked to one doctor may only touch visits under that
+        doctor (a Doctor with no link may touch any visit).
+        Returns None when the visit does not exist (the caller
+        reports 404). Raises PermissionError otherwise."""
+        visit = self.opd_ipd.get_visit(visit_id)
+        if role == "Doctor" and visit is not None \
+                and user_doctor_id is not None \
+                and user_doctor_id.upper() != visit["doctor_id"]:
+            raise PermissionError(
+                "Doctors can only change their own OPD visits.")
+        return visit
+
+    def start_opd_visit(self, visit_id, started_by="system",
+                        role="Admin", user_doctor_id=None):
+        """Start the consultation (Waiting -> In Consultation).
+        Admin or the visit's own Doctor; a Receptionist may not
+        (PermissionError). Raises ValueError if the visit does not
+        exist or is not waiting. Returns the updated visit."""
+        visit = self._opd_visit_for_doctor(visit_id, role,
+                                           user_doctor_id)
+        if visit is None:
+            raise ValueError("OPD visit not found.")
+        if role not in ("Admin", "Doctor"):
+            raise PermissionError(
+                f"Role {role} cannot start OPD consultations.")
+        return self.opd_ipd.start_visit(visit_id, started_by)
+
+    def complete_opd_visit(self, visit_id, completed_by="system",
+                           role="Admin", user_doctor_id=None):
+        """Finish the consultation (In Consultation -> Completed).
+        Admin or the visit's own Doctor; a Receptionist may not
+        (PermissionError). Raises ValueError if the visit does not
+        exist or is not in consultation. Returns the updated visit."""
+        visit = self._opd_visit_for_doctor(visit_id, role,
+                                           user_doctor_id)
+        if visit is None:
+            raise ValueError("OPD visit not found.")
+        if role not in ("Admin", "Doctor"):
+            raise PermissionError(
+                f"Role {role} cannot complete OPD consultations.")
+        return self.opd_ipd.complete_visit(visit_id, completed_by)
+
+    def cancel_opd_visit(self, visit_id, cancelled_by="system",
+                         role="Admin", user_doctor_id=None):
+        """Cancel a visit (Waiting or In Consultation -> Cancelled).
+        Admin, Receptionist, or the visit's own Doctor. A Completed
+        visit can never be cancelled. Raises ValueError if the visit
+        does not exist or cannot be cancelled. Returns the updated
+        visit."""
+        visit = self._opd_visit_for_doctor(visit_id, role,
+                                           user_doctor_id)
+        if visit is None:
+            raise ValueError("OPD visit not found.")
+        if role not in ("Admin", "Doctor", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot cancel OPD visits.")
+        return self.opd_ipd.cancel_visit(visit_id, cancelled_by)
+
+    def generate_opd_bill(self, visit_id, role="Admin"):
+        """Bill a Completed OPD visit — the first line is the
+        consultation fee frozen into the visit. The bill token is
+        ``OPD-<visit id>``, so the one-bill-per-token rule refuses
+        a second bill for the same visit with a plain message.
+
+        Admin and Receptionist may bill (the same roles as
+        create_bill); a Doctor may not (PermissionError). Raises
+        ValueError if the visit does not exist, is not Completed,
+        or was already billed. Returns the bill."""
+        if role not in ("Admin", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot bill OPD visits.")
+        visit = self.opd_ipd.get_visit(visit_id)
+        if visit is None:
+            raise ValueError("OPD visit not found.")
+        if visit["status"] != "Completed":
+            raise ValueError(
+                "Only a Completed OPD visit can be billed — this one"
+                f" is {visit['status']}.")
+        if visit.get("bill_id") is not None:
+            raise ValueError(
+                "This OPD visit has already been billed"
+                f" (bill #{visit['bill_id']}).")
+        bill = self.billing.create_bill(
+            visit["patient_id"], visit["patient_name"],
+            visit["doctor_id"], visit["doctor_name"],
+            f"OPD-{visit['id']}", visit["fee"])
+        self.opd_ipd.set_visit_bill(visit_id, bill["id"])
+        return bill
+
+    def admit_patient(self, pid, doctor_id, bed_no, ward="General",
+                      reason="", admitted_by="system", role="Admin",
+                      user_doctor_id=None):
+        """Admit a patient to a bed (IPD).
+
+        The bed must be free — an occupied bed is refused with a
+        plain message naming the patient in it — and the patient
+        must not already be admitted. The admission occupies the
+        bed at once (the same ``self.beds`` the bed menu and the
+        discharge flow use, so it survives a restart through the
+        database). ``ward`` is a simple label (blank means
+        General).
+
+        Roles: admitting is bed management — Admin and Receptionist
+        only; a Doctor may not admit (PermissionError). Raises
+        ValueError for an unknown patient / doctor, a bed number
+        outside 1–10, an occupied bed or a patient already
+        admitted. Returns the stored admission.
+        """
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        doctor_id = str(doctor_id or "").strip().upper()
+        doc = self.doctors_map.get(doctor_id)
+        if not doc:
+            raise ValueError("Doctor not found.")
+        if role not in ("Admin", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot admit patients.")
+        try:
+            bed_no = int(bed_no)
+        except (TypeError, ValueError):
+            raise ValueError("Bed number must be a whole number.")
+        if not 1 <= bed_no <= self.NUM_BEDS:
+            raise ValueError(
+                f"Bed number must be between 1 and {self.NUM_BEDS}.")
+        occupant = self.beds[bed_no - 1]
+        if occupant != 0:
+            other = self.patients_map.get(occupant)
+            name = other["name"] if other else f"patient #{occupant}"
+            raise ValueError(
+                f"Bed {bed_no} is already occupied by {name}.")
+        if self.opd_ipd.active_admission_for_patient(pid) is not None:
+            raise ValueError(
+                f"{pat['name']} is already admitted.")
+        self.beds[bed_no - 1] = pid
+        try:
+            adm = self.opd_ipd.admit(
+                pid, pat["name"], doc["id"], doc["name"], bed_no,
+                ward=ward, reason=reason, admitted_by=admitted_by)
+        except Exception:
+            self.beds[bed_no - 1] = 0
+            raise
+        self._persist()
+        return adm
+
+    def get_ipd_admission(self, admission_id):
+        """One IPD admission, or None."""
+        return self.opd_ipd.get_admission(admission_id)
+
+    def list_ipd_admissions(self, patient_id=None, doctor_id=None,
+                            status=None, q=None, role="Admin",
+                            user_doctor_id=None):
+        """IPD admissions, newest first, optionally filtered by
+        patient / doctor / status / a search string (patient name
+        or ward).
+
+        A Doctor linked to one doctor only ever sees that doctor's
+        admissions, whatever they ask for. Unknown patients /
+        doctors give an empty list, not an error.
+        """
+        if role == "Doctor" and user_doctor_id is not None:
+            doctor_id = user_doctor_id.upper()
+        if doctor_id is not None:
+            doctor_id = str(doctor_id).strip().upper()
+        rows = self.opd_ipd.list_admissions(
+            patient_id=patient_id, doctor_id=doctor_id, status=status)
+        if q:
+            needle = str(q).strip().lower()
+            if needle:
+                rows = [a for a in rows
+                        if needle in (a["patient_name"] or "").lower()
+                        or needle in (a["ward"] or "").lower()]
+        return list(reversed(rows))
+
+    def bed_occupancy(self):
+        """Every bed: number, who occupies it (patient id + name or
+        None), the ward label and admission id when the occupant
+        is here through an IPD admission, and whether it is free.
+        Beds assigned through the bed menu (without an admission)
+        show their occupant with ward "—" and no admission."""
+        out = []
+        for i, pid in enumerate(self.beds, 1):
+            adm = None
+            if pid != 0:
+                adm = self.opd_ipd.active_admission_for_patient(pid)
+            pat = self.patients_map.get(pid) if pid != 0 else None
+            out.append({
+                "bed_no": i,
+                "patient_id": pid if pid != 0 else None,
+                "patient_name": pat["name"] if pat else None,
+                "ward": adm["ward"] if adm else "—",
+                "admission_id": adm["id"] if adm else None,
+                "free": pid == 0,
+            })
+        return out
+
+    def opd_ipd_summary(self, start, end, doctor_id=None,
+                        department=None):
+        """OPD / IPD figures for a date range (YYYY-MM-DD,
+        inclusive): OPD visits in the range by their current status
+        (waiting / in consultation / completed / cancelled), current
+        admissions right now, and bed occupancy (occupied / total /
+        percent). ``doctor_id`` / ``department`` narrow the visit
+        counts the same way the appointment report does; a Doctor
+        user passes their own doctor_id (the server enforces it).
+        Admissions and beds are hospital-wide — they are never
+        narrowed by doctor."""
+        start = str(start)
+        end = str(end)
+        if doctor_id:
+            doctor_id = str(doctor_id).strip().upper()
+        if department:
+            department = str(department).strip()
+        waiting = in_consult = completed = cancelled = 0
+        for visit in self.opd_ipd.list_visits():
+            if not (start <= visit["date"] <= end):
+                continue
+            if doctor_id and visit["doctor_id"] != doctor_id:
+                continue
+            if department:
+                doc = self.doctors_map.get(visit["doctor_id"])
+                if doc is None or doc["spec"] != department:
+                    continue
+            if visit["status"] == "Waiting":
+                waiting += 1
+            elif visit["status"] == "In Consultation":
+                in_consult += 1
+            elif visit["status"] == "Completed":
+                completed += 1
+            elif visit["status"] == "Cancelled":
+                cancelled += 1
+        occupied = sum(1 for b in self.beds if b != 0)
+        return {
+            "opd_waiting": waiting,
+            "opd_in_consultation": in_consult,
+            "opd_completed": completed,
+            "opd_cancelled": cancelled,
+            "opd_total": waiting + in_consult + completed + cancelled,
+            "admissions_current": len(
+                self.opd_ipd.list_admissions(status="Admitted")),
+            "beds_occupied": occupied,
+            "beds_total": self.NUM_BEDS,
+            "bed_occupancy_pct": round(
+                100 * occupied / self.NUM_BEDS, 1) if self.NUM_BEDS else 0,
+        }
 
     def add_note(self, pid, note_text):
         p = self.patients_map.get(pid)
@@ -1998,6 +2353,14 @@ class Hospital:
         lab = self.lab_summary(start.isoformat(), end.isoformat(),
                                doctor_id=doctor_id,
                                department=department)
+        # Step 15 (OPD / IPD): OPD visits in the same period, with
+        # the same doctor / department filters, plus current
+        # admissions and bed occupancy right now (hospital-wide —
+        # never narrowed by doctor).
+        opd_ipd = self.opd_ipd_summary(start.isoformat(),
+                                       end.isoformat(),
+                                       doctor_id=doctor_id,
+                                       department=department)
         # Appointments per day in the range (the bar chart).
         per_day = []
         day = start
@@ -2021,7 +2384,7 @@ class Hospital:
             "per_doctor": per_doctor,
             "per_department": per_department,
             "revenue": revenue, "unpaid_total": unpaid_total,
-            "lab": lab,
+            "lab": lab, "opd_ipd": opd_ipd,
             "per_day": per_day,
             "cancelled_list": [a for a in rows
                                if a["status"] == "Cancelled"],
@@ -2065,6 +2428,24 @@ class Hospital:
         writer.writerow(["Lab tests cancelled", lab.get("cancelled", 0)])
         writer.writerow(["Lab revenue (Completed, Rs)",
                          lab.get("revenue", 0)])
+        writer.writerow([])
+        writer.writerow(["OPD / IPD"])
+        opd_ipd = report.get("opd_ipd") or {}
+        writer.writerow(["OPD visits (in period)",
+                         opd_ipd.get("opd_total", 0)])
+        writer.writerow(["OPD visits completed",
+                         opd_ipd.get("opd_completed", 0)])
+        writer.writerow(["OPD visits waiting / in consultation",
+                         opd_ipd.get("opd_waiting", 0),
+                         opd_ipd.get("opd_in_consultation", 0)])
+        writer.writerow(["OPD visits cancelled",
+                         opd_ipd.get("opd_cancelled", 0)])
+        writer.writerow(["Current admissions",
+                         opd_ipd.get("admissions_current", 0)])
+        writer.writerow(["Beds occupied",
+                         f"{opd_ipd.get('beds_occupied', 0)}"
+                         f" / {opd_ipd.get('beds_total', 0)}"
+                         f" ({opd_ipd.get('bed_occupancy_pct', 0)}%)"])
         writer.writerow([])
         writer.writerow(["By status"])
         writer.writerow(["Status", "Count"])
@@ -4391,6 +4772,234 @@ def laboratory_menu(hosp, role, user):
                          if order["status"] == "Completed" else ""))
 
 
+def _print_opd_visit(v):
+    """One OPD visit on one CLI line (or two with the reason)."""
+    when = v["date"] + (f" {v['time']}" if v.get("time") else "")
+    print(f"    Visit #{v['id']} | {when} | {v['patient_name']}"
+          f" (#{v['patient_id']}) | {v['doctor_name']} |"
+          f" Rs {v['fee']} | {v['status']}"
+          + (f" | Bill #{v['bill_id']}" if v.get("bill_id") else "")
+          + (f" | APT {v['apt_id']}" if v.get("apt_id") else ""))
+    print(f"      Reason: {v['reason']}")
+
+
+def _print_ipd_admission(a):
+    """One IPD admission on one CLI line (or two with the reason)."""
+    print(f"    Admission #{a['id']} | {a['patient_name']}"
+          f" (#{a['patient_id']}) | {a['doctor_name']} |"
+          f" Bed {a['bed_no']} ({a['ward']}) | {a['status']}"
+          f" | Admitted {a['admission_date']}"
+          + (f" | Discharged {a['discharged_at']}"
+             if a["status"] == "Discharged" else ""))
+    if a.get("reason"):
+        print(f"      Reason: {a['reason']}")
+
+
+def opd_ipd_menu(hosp, role, user):
+    """OPD / IPD (Step 15, menu 29): register OPD visits, start /
+    complete / cancel them, bill a completed visit, admit patients
+    to beds, and view admissions + bed occupancy.
+
+    Registering is Admin + Receptionist (+ a Doctor for their own
+    patients); starting and completing is Admin + the visit's own
+    Doctor; cancelling is Admin + Receptionist + the visit's own
+    Doctor; billing is Admin + Receptionist; admitting is Admin +
+    Receptionist (bed management). Viewing is every role — a Doctor
+    linked to one doctor only ever sees that doctor's visits and
+    admissions. Discharge of an admitted patient goes through the
+    Step 13 discharge flow (menu 26) — it closes the admission and
+    frees the bed.
+    """
+    while True:
+        print("\n  --- OPD / IPD ---")
+        print("  1. Register an OPD visit (walk-in)")
+        print("  2. Today's OPD visits (start / complete / cancel / bill)")
+        print("  3. Admit a patient (IPD)")
+        print("  4. Current admissions + bed occupancy")
+        print("  5. View a patient's OPD / IPD history")
+        print("  6. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "6":
+            return
+        if opt not in ("1", "2", "3", "4", "5"):
+            print("  Pick 1-6.")
+            continue
+        if opt == "1":
+            if not can(role, "register_opd_visit"):
+                print("  Only Admin, Doctors and Receptionist register"
+                      " OPD visits.")
+                continue
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            doctor_id = user.get("doctor_id")
+            if role == "Doctor" and doctor_id:
+                print(f"  Registering as {doctor_id} (your doctor).")
+            else:
+                doctor_id = input("  Doctor ID: ").strip().upper()
+            reason = input("  Reason / complaint: ").strip()
+            apt_id = input("  Appointment ID (optional, e.g. APT-0001): "
+                           "").strip() or None
+            time_raw = input("  Time (optional, HH:MM, blank = none): "
+                             "").strip() or None
+            try:
+                visit = hosp.register_opd_visit(
+                    pid, doctor_id, reason, apt_id=apt_id,
+                    appt_time=time_raw, created_by=user["username"],
+                    role=role, user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  OPD visit #{visit['id']} registered for "
+                  f"{visit['patient_name']} with {visit['doctor_name']} —"
+                  f" Rs {visit['fee']} (Waiting).")
+        elif opt == "2":
+            today = datetime.date.today().isoformat()
+            rows = hosp.list_opd_visits(
+                date=today, role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if not rows:
+                print("  No OPD visits today.")
+                continue
+            for v in rows:
+                _print_opd_visit(v)
+            try:
+                vid = int(input(
+                    "  Visit ID to change (blank = back): ").strip() or "0")
+            except ValueError:
+                print("  Visit ID must be a number.")
+                continue
+            if vid == 0:
+                continue
+            visit = hosp.get_opd_visit(vid)
+            if visit is None:
+                print("  OPD visit not found.")
+                continue
+            _print_opd_visit(visit)
+            action = input(
+                "  Action (start / complete / cancel / bill / back): "
+                "").strip().lower()
+            if action == "back" or not action:
+                continue
+            try:
+                if action == "start":
+                    updated = hosp.start_opd_visit(
+                        vid, started_by=user["username"], role=role,
+                        user_doctor_id=user.get("doctor_id"))
+                    print(f"  Visit #{vid} is now In Consultation.")
+                elif action == "complete":
+                    updated = hosp.complete_opd_visit(
+                        vid, completed_by=user["username"], role=role,
+                        user_doctor_id=user.get("doctor_id"))
+                    print(f"  Visit #{vid} is now Completed.")
+                elif action == "cancel":
+                    updated = hosp.cancel_opd_visit(
+                        vid, cancelled_by=user["username"], role=role,
+                        user_doctor_id=user.get("doctor_id"))
+                    print(f"  Visit #{vid} cancelled.")
+                elif action == "bill":
+                    bill = hosp.generate_opd_bill(vid, role=role)
+                    print(f"  Bill #{bill['id']} created —"
+                          f" Total Rs {bill['total']} (Unpaid).")
+                else:
+                    print("  Pick start / complete / cancel / bill.")
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+        elif opt == "3":
+            if not can(role, "admit_patient"):
+                print("  Only Admin and Receptionist admit patients.")
+                continue
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            doctor_id = input("  Doctor ID: ").strip().upper()
+            beds = hosp.bed_occupancy()
+            free = [b["bed_no"] for b in beds if b["free"]]
+            print("  Free beds: " + (", ".join(map(str, free))
+                                     if free else "none"))
+            try:
+                bed_no = int(input("  Bed number: "))
+            except ValueError:
+                print("  Bed number must be a whole number.")
+                continue
+            ward = input(
+                "  Ward (General / Male / Female / Children / ICU): "
+                "").strip() or "General"
+            reason = input("  Reason / diagnosis: ").strip()
+            try:
+                adm = hosp.admit_patient(
+                    pid, doctor_id, bed_no, ward=ward, reason=reason,
+                    admitted_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Admission #{adm['id']}: {adm['patient_name']} is"
+                  f" now in Bed {bed_no} ({adm['ward']}) under"
+                  f" {adm['doctor_name']}.")
+        elif opt == "4":
+            beds = hosp.bed_occupancy()
+            for b in beds:
+                if b["free"]:
+                    print(f"    Bed {b['bed_no']}: Free")
+                else:
+                    print(f"    Bed {b['bed_no']}: {b['patient_name']}"
+                          f" (#{b['patient_id']}) — {b['ward']}"
+                          + (f" — Admission #{b['admission_id']}"
+                             if b["admission_id"] else ""))
+            current = hosp.list_ipd_admissions(
+                status="Admitted", role=role,
+                user_doctor_id=user.get("doctor_id"))
+            print(f"  Current admissions: {len(current)}")
+            for a in current:
+                _print_ipd_admission(a)
+            history = hosp.list_ipd_admissions(
+                status="Discharged", role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if history:
+                print(f"  Past admissions: {len(history)}")
+                for a in history:
+                    _print_ipd_admission(a)
+        elif opt == "5":
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            visits = hosp.list_opd_visits(
+                patient_id=pid, role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if visits:
+                print("  OPD visits:")
+                for v in visits:
+                    _print_opd_visit(v)
+            else:
+                print("  No OPD visits for this patient.")
+            rows = hosp.list_ipd_admissions(
+                patient_id=pid, role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if rows:
+                print("  IPD admissions:")
+                for a in rows:
+                    _print_ipd_admission(a)
+            else:
+                print("  No IPD admissions for this patient.")
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -4436,6 +5045,7 @@ MENU = [
     ("26", "Discharge Patient", "discharge_patient"),  # Step 13: discharge
     ("27", "Prescriptions", "view_prescriptions"),  # Step 13: prescriptions
     ("28", "Laboratory", "view_lab"),  # Step 14: lab tests + orders
+    ("29", "OPD / IPD", "view_opd_ipd"),  # Step 15: OPD visits + admissions
 ]
 
 
@@ -4530,6 +5140,8 @@ def main():
             prescriptions_menu(hosp, role, user)
         elif choice == "28":
             laboratory_menu(hosp, role, user)
+        elif choice == "29":
+            opd_ipd_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

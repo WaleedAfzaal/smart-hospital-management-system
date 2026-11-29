@@ -279,6 +279,19 @@ def report_pdf(report):
         _text(f"Lab orders cancelled: {report['lab']['cancelled']}")
         _text(f"Lab revenue (Completed orders): "
               f"Rs {report['lab']['revenue']}")
+    # Step 15: the OPD / IPD figures for the same period, when the
+    # report carries them (older reports have no "opd_ipd").
+    if report.get("opd_ipd"):
+        opd = report["opd_ipd"]
+        _heading("OPD / IPD")
+        _text(f"OPD visits (in period): {opd['opd_total']}")
+        _text(f"OPD visits completed: {opd['opd_completed']}")
+        _text(f"OPD visits waiting / in consultation: "
+              f"{opd['opd_waiting']} / {opd['opd_in_consultation']}")
+        _text(f"OPD visits cancelled: {opd['opd_cancelled']}")
+        _text(f"Current admissions: {opd['admissions_current']}")
+        _text(f"Beds occupied: {opd['beds_occupied']} / "
+              f"{opd['beds_total']} ({opd['bed_occupancy_pct']}%)")
     _heading("By status")
     _table([("Status", _R_MARGIN, 20), ("Count", 300, 8)],
            [[s, str(report["by_status"][s])] for s in

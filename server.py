@@ -162,6 +162,32 @@ cancels it (Admin or the ordering Doctor). The patient detail also
 carries ``lab_orders``, and the analytics report carries a "lab"
 block (ordered / collected / completed / cancelled + lab revenue
 from Completed orders) that the CSV and PDF exports include too.
+
+Step 15 (OPD / IPD Management): ``GET /api/opd/visits`` lists OPD
+visits (``?patient_id=``, ``?doctor_id=``, ``?status=``, ``?date=``,
+``?q=`` search by patient name or reason) and ``GET
+/api/opd/visits/<id>`` returns one; ``POST /api/opd/visits``
+registers a walk-in visit (Admin + Receptionist for anyone, Doctor
+only their own patients under their own doctor) and ``POST
+/api/opd/visits/<id>/start`` / ``/complete`` moves it Waiting ->
+In Consultation -> Completed (Admin or the visit's own Doctor —
+a Receptionist may not), ``/cancel`` cancels it (Admin +
+Receptionist + the visit's own Doctor) and ``/bill`` bills a
+Completed visit (Admin + Receptionist — the first line is the
+consultation fee frozen into the visit, one bill per visit).
+``GET /api/ipd/admissions`` lists IPD admissions
+(``?patient_id=``, ``?doctor_id=``, ``?status=``, ``?q=`` search by
+patient name or ward), ``GET /api/ipd/admissions/<id>`` returns
+one, ``POST /api/ipd/admissions`` admits a patient to a bed
+(Admin + Receptionist only; the bed must be free and the patient
+not already admitted), and ``GET /api/ipd/beds`` shows bed
+occupancy (every bed with its occupant, ward and admission).
+Discharging an admitted patient goes through the Step 13 discharge
+flow — it closes the admission (with the discharge id on it) and
+frees the bed. The patient detail also carries ``opd_visits`` and
+``ipd_admissions``, and the analytics report carries an "opd_ipd"
+block (today's OPD visits by status, current admissions, bed
+occupancy %) that the CSV and PDF exports include too.
 """
 
 import argparse
@@ -182,6 +208,7 @@ from hospital import (APPOINTMENT_TYPES, BOOKING_STATUSES, DEFAULT_DB_PATH,
                       validate_appt_datetime, validate_gender,
                       validate_patient_details, validate_phone)
 from notifications import NOTIFICATION_TYPES
+from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES
 from pdf_export import appointments_pdf, report_pdf
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -761,6 +788,148 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     return self._forbidden(self._user["role"])
                 return self._send_json({"ok": True, "lab_order": order})
 
+            # ---- Step 15: OPD visits (the OPD view).
+            # ?patient_id=, ?doctor_id=, ?status=, ?date=, ?q=
+            # (patient name or reason). A Doctor linked to one doctor
+            # only ever sees that doctor's visits, whatever they ask
+            # for.
+            if path == "/api/opd/visits":
+                pid = None
+                if query.get("patient_id"):
+                    pid = _parse_int(query.get("patient_id")[0])
+                    if pid is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Patient ID must be a number."}, 400)
+                    if pid not in hospital.patients_map:
+                        return self._send_json(
+                            {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = query.get("doctor_id", [None])[0]
+                if doctor_id is not None:
+                    doctor_id = doctor_id.strip().upper()
+                    if doctor_id not in hospital.doctors_map:
+                        return self._send_json(
+                            {"ok": False, "error": "Doctor not found."}, 404)
+                status = query.get("status", [None])[0]
+                if status not in (None, "") \
+                        and status not in OPD_VISIT_STATUSES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Status must be one of: "
+                         + ", ".join(OPD_VISIT_STATUSES) + "."}, 400)
+                date = query.get("date", [None])[0]
+                if date:
+                    try:
+                        date, _ = validate_appt_datetime(date, None)
+                    except ValueError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "opd_visits": hospital.list_opd_visits(
+                        patient_id=pid, doctor_id=doctor_id,
+                        status=status or None, date=date,
+                        q=query.get("q", [None])[0],
+                        role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id")),
+                })
+
+            # ---- Step 15: one OPD visit. A Doctor linked to one
+            # doctor may only read their own doctor's visits.
+            if path.startswith("/api/opd/visits/"):
+                raw = path.removeprefix("/api/opd/visits/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    vid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "OPD visit ID must be a number."}, 400)
+                visit = hospital.get_opd_visit(vid)
+                if visit is None:
+                    return self._send_json(
+                        {"ok": False, "error": "OPD visit not found."}, 404)
+                doctor_filter = self._doctor_filter()
+                if doctor_filter is not None \
+                        and doctor_filter != visit["doctor_id"]:
+                    return self._forbidden(self._user["role"])
+                return self._send_json({"ok": True, "opd_visit": visit})
+
+            # ---- Step 15: IPD admissions (the IPD view).
+            # ?patient_id=, ?doctor_id=, ?status=, ?q= (patient name
+            # or ward). A Doctor linked to one doctor only ever sees
+            # that doctor's admissions, whatever they ask for.
+            if path == "/api/ipd/admissions":
+                pid = None
+                if query.get("patient_id"):
+                    pid = _parse_int(query.get("patient_id")[0])
+                    if pid is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Patient ID must be a number."}, 400)
+                    if pid not in hospital.patients_map:
+                        return self._send_json(
+                            {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = query.get("doctor_id", [None])[0]
+                if doctor_id is not None:
+                    doctor_id = doctor_id.strip().upper()
+                    if doctor_id not in hospital.doctors_map:
+                        return self._send_json(
+                            {"ok": False, "error": "Doctor not found."}, 404)
+                status = query.get("status", [None])[0]
+                if status not in (None, "") \
+                        and status not in IPD_ADMISSION_STATUSES:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Status must be one of: "
+                         + ", ".join(IPD_ADMISSION_STATUSES) + "."}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "ipd_admissions": hospital.list_ipd_admissions(
+                        patient_id=pid, doctor_id=doctor_id,
+                        status=status or None,
+                        q=query.get("q", [None])[0],
+                        role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id")),
+                })
+
+            # ---- Step 15: one IPD admission. A Doctor linked to one
+            # doctor may only read their own doctor's admissions.
+            if path.startswith("/api/ipd/admissions/"):
+                raw = path.removeprefix("/api/ipd/admissions/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    aid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "IPD admission ID must be a number."},
+                        400)
+                adm = hospital.get_ipd_admission(aid)
+                if adm is None:
+                    return self._send_json(
+                        {"ok": False, "error": "IPD admission not found."},
+                        404)
+                doctor_filter = self._doctor_filter()
+                if doctor_filter is not None \
+                        and doctor_filter != adm["doctor_id"]:
+                    return self._forbidden(self._user["role"])
+                return self._send_json({"ok": True, "ipd_admission": adm})
+
+            # ---- Step 15: bed occupancy — every bed with who is in
+            # it (patient, ward, admission) or Free, plus the totals.
+            if path == "/api/ipd/beds":
+                beds = hospital.bed_occupancy()
+                return self._send_json({
+                    "ok": True, "beds": beds,
+                    "occupied": sum(1 for b in beds if not b["free"]),
+                    "total": len(beds),
+                })
+
             if path.startswith("/api/patients/"):
                 raw = path.removeprefix("/api/patients/").strip("/")
                 try:
@@ -776,7 +945,8 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 # Step 13: the patient detail also carries the
                 # discharge status + history, their prescriptions
                 # and the unpaid-bills warning. Step 14: it also
-                # carries their lab orders.
+                # carries their lab orders. Step 15: it also carries
+                # their OPD visits and IPD admissions, latest first.
                 status = hospital.patient_discharge_status(pid)
                 return self._send_json(
                     {"ok": True, "patient": _serialize_patient(found),
@@ -786,6 +956,12 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                          patient_id=pid, role=self._user["role"],
                          user_doctor_id=self._user.get("doctor_id")),
                      "lab_orders": hospital.list_lab_orders(
+                         patient_id=pid, role=self._user["role"],
+                         user_doctor_id=self._user.get("doctor_id")),
+                     "opd_visits": hospital.list_opd_visits(
+                         patient_id=pid, role=self._user["role"],
+                         user_doctor_id=self._user.get("doctor_id")),
+                     "ipd_admissions": hospital.list_ipd_admissions(
                          patient_id=pid, role=self._user["role"],
                          user_doctor_id=self._user.get("doctor_id")),
                      "unpaid_bills": status["unpaid_bills"],
@@ -1712,6 +1888,178 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "message": f"Lab order #{oid} cancelled "
                                f"({order['test_name']}).",
                     "lab_order": order,
+                })
+
+            # ---- Step 15: register an OPD visit (walk-in — no
+            # appointment needed). Body: {patient_id, doctor_id,
+            # reason, apt_id?, date?, time?}. Admin + Receptionist
+            # for anyone; a Doctor only for their own patients under
+            # their own doctor (the fine rule lives in
+            # Hospital.register_opd_visit).
+            if path == "/api/opd/visits":
+                if not can(role, "register_opd_visit"):
+                    return self._forbidden(role)
+                pid = _parse_int(data.get("patient_id"))
+                if pid is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doctor_id:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor ID is required."}, 400)
+                if doctor_id not in hospital.doctors_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor not found."}, 404)
+                reason = str(data.get("reason", "")).strip()
+                if not reason:
+                    return self._send_json(
+                        {"ok": False, "error": "Reason is required."}, 400)
+                try:
+                    visit = hospital.register_opd_visit(
+                        pid, doctor_id, reason,
+                        apt_id=data.get("apt_id"),
+                        appt_date=data.get("date"),
+                        appt_time=data.get("time"),
+                        created_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"OPD visit #{visit['id']} registered for "
+                               f"{visit['patient_name']} with "
+                               f"{visit['doctor_name']} — "
+                               f"Rs {visit['fee']} (Waiting).",
+                    "opd_visit": visit,
+                })
+
+            # ---- Step 15: start / complete / cancel / bill an OPD
+            # visit. Starting and completing is Admin + the visit's
+            # own Doctor (a Receptionist gets 403); cancelling is
+            # Admin + Receptionist + the visit's own Doctor; billing
+            # is Admin + Receptionist, and only a Completed visit
+            # can be billed.
+            if path.startswith("/api/opd/visits/"):
+                raw = path.removeprefix("/api/opd/visits/").strip("/")
+                parts = [p for p in raw.split("/") if p]
+                if len(parts) != 2 or parts[1] not in (
+                        "start", "complete", "cancel", "bill"):
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                action = parts[1]
+                perm = {"start": "start_opd_visit",
+                        "complete": "complete_opd_visit",
+                        "cancel": "cancel_opd_visit",
+                        "bill": "bill_opd_visit"}[action]
+                if not can(role, perm):
+                    return self._forbidden(role)
+                try:
+                    vid = int(parts[0])
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "OPD visit ID must be a number."}, 400)
+                if hospital.get_opd_visit(vid) is None:
+                    return self._send_json(
+                        {"ok": False, "error": "OPD visit not found."}, 404)
+                try:
+                    if action == "start":
+                        visit = hospital.start_opd_visit(
+                            vid, started_by=self._user["username"],
+                            role=role,
+                            user_doctor_id=self._user.get("doctor_id"))
+                        message = (f"OPD visit #{vid} is now "
+                                   "In Consultation.")
+                    elif action == "complete":
+                        visit = hospital.complete_opd_visit(
+                            vid, completed_by=self._user["username"],
+                            role=role,
+                            user_doctor_id=self._user.get("doctor_id"))
+                        message = f"OPD visit #{vid} is now Completed."
+                    elif action == "cancel":
+                        visit = hospital.cancel_opd_visit(
+                            vid, cancelled_by=self._user["username"],
+                            role=role,
+                            user_doctor_id=self._user.get("doctor_id"))
+                        message = f"OPD visit #{vid} cancelled."
+                    else:
+                        bill = hospital.generate_opd_bill(vid, role=role)
+                        return self._send_json({
+                            "ok": True,
+                            "message": f"Bill #{bill['id']} created — "
+                                       f"Total Rs {bill['total']} (Unpaid).",
+                            "bill": bill,
+                            "opd_visit": hospital.get_opd_visit(vid),
+                        })
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json(
+                    {"ok": True, "message": message, "opd_visit": visit})
+
+            # ---- Step 15: admit a patient (IPD). Body: {patient_id,
+            # doctor_id, bed_no, ward?, reason?}. Admin +
+            # Receptionist only (bed management); a Doctor gets 403.
+            # The bed must be free and the patient not already
+            # admitted (Hospital.admit_patient refuses both with a
+            # plain message). Discharging an admitted patient goes
+            # through the Step 13 discharge flow (POST
+            # /api/patients/<id>/discharge), which closes the
+            # admission and frees the bed.
+            if path == "/api/ipd/admissions":
+                if not can(role, "admit_patient"):
+                    return self._forbidden(role)
+                pid = _parse_int(data.get("patient_id"))
+                if pid is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doctor_id:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor ID is required."}, 400)
+                if doctor_id not in hospital.doctors_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor not found."}, 404)
+                bed_no = _parse_int(data.get("bed_no"))
+                if bed_no is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Bed number must be a whole number."}, 400)
+                try:
+                    adm = hospital.admit_patient(
+                        pid, doctor_id, bed_no,
+                        ward=data.get("ward", "General") or "General",
+                        reason=data.get("reason", ""),
+                        admitted_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Admission #{adm['id']}: "
+                               f"{adm['patient_name']} is now in Bed "
+                               f"{adm['bed_no']} ({adm['ward']}) under "
+                               f"{adm['doctor_name']}.",
+                    "ipd_admission": adm,
                 })
 
             # ---- Edit Patient (Step 5): POST /api/patients/<id> with

@@ -92,6 +92,49 @@ PERMISSIONS = {
     # a Doctor only ever sees their own queue's plus hospital-wide
     # ones (the fine rule lives in Hospital.list_notifications).
     "view_notifications": {"Admin", "Doctor", "Receptionist"},
+    # Step 13 (Discharge + Prescriptions): discharging is Admin +
+    # Doctor (a Doctor only their OWN patients — the fine rule lives
+    # in Hospital.discharge_patient); writing a prescription is
+    # Admin + Doctor (own patients, under their own doctor — the fine
+    # rule lives in Hospital.create_prescription); dispensing is
+    # Admin + Receptionist (the pharmacy); viewing discharge and
+    # prescription records is every role.
+    "discharge_patient": {"Admin", "Doctor"},
+    "write_prescription": {"Admin", "Doctor"},
+    "dispense_prescription": {"Admin", "Receptionist"},
+    "view_prescriptions": {"Admin", "Doctor", "Receptionist"},
+    # Step 14 (Laboratory): the test catalogue is Admin only;
+    # ordering is Admin + Doctor (a Doctor only their OWN patients
+    # under their own doctor — the fine rule lives in
+    # Hospital.order_lab_tests); collecting a sample is Admin +
+    # Receptionist (the lab desk); entering a result is Admin + the
+    # ORDERING Doctor only (the fine rule lives in
+    # Hospital.enter_lab_result); cancelling is Admin + the ordering
+    # Doctor; viewing lab tests and orders is every role (a Doctor
+    # linked to one doctor only ever sees that doctor's orders).
+    "manage_lab_tests": {"Admin"},
+    "order_lab_test": {"Admin", "Doctor"},
+    "collect_lab_sample": {"Admin", "Receptionist"},
+    "enter_lab_result": {"Admin", "Doctor"},
+    "cancel_lab_order": {"Admin", "Doctor"},
+    # Step 15: OPD / IPD. Viewing is every role (a Doctor only ever
+    # sees their own patients' visits and admissions). Registering
+    # is Admin + Doctor + Receptionist (a Doctor only for their own
+    # patients, under their own doctor); starting and completing a
+    # consultation is Admin + the visit's own Doctor (a Receptionist
+    # may not); cancelling is Admin + Receptionist + the visit's own
+    # Doctor; billing is Admin + Receptionist (the same roles as
+    # create_bill); admitting is bed management — Admin +
+    # Receptionist only. Discharging an admitted patient goes
+    # through the Step 13 discharge flow (discharge_patient).
+    "view_opd_ipd": {"Admin", "Doctor", "Receptionist"},
+    "register_opd_visit": {"Admin", "Doctor", "Receptionist"},
+    "start_opd_visit": {"Admin", "Doctor"},
+    "complete_opd_visit": {"Admin", "Doctor"},
+    "cancel_opd_visit": {"Admin", "Doctor", "Receptionist"},
+    "bill_opd_visit": {"Admin", "Receptionist"},
+    "admit_patient": {"Admin", "Receptionist"},
+    "view_lab": {"Admin", "Doctor", "Receptionist"},
 }
 
 _USERS_SCHEMA = """

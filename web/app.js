@@ -59,6 +59,16 @@ const OP_PERMS = {
      Admin or the ordering Doctor, the catalogue is Admin only.
      The server enforces it; the forms just hide those buttons. */
   "lab": ["Admin", "Doctor", "Receptionist"],
+  /* Step 15 (OPD / IPD): every role may open it — a Doctor linked
+     to one doctor only sees that doctor's visits and admissions.
+     Registering is Admin/Doctor/Receptionist, starting and
+     completing a consultation is Admin or the visit's own Doctor,
+     cancelling is Admin/Receptionist/the visit's own Doctor,
+     billing is Admin/Receptionist, admitting is Admin/Receptionist
+     (bed management). Discharging an admitted patient goes through
+     the Step 13 discharge flow. The server enforces it; the forms
+     just hide those buttons. */
+  "opd-ipd": ["Admin", "Doctor", "Receptionist"],
 };
 
 function canUse(op) {
@@ -88,6 +98,14 @@ function statusTagClass(status) {
 function labTagClass(status) {
   return {"Ordered": "tag-pending", "Sample Collected": "tag-progress",
     "Completed": "tag-done", "Cancelled": "tag-cancel"}[status] || "tag-nor";
+}
+
+/* Step 15 (OPD / IPD): status colours for OPD visits and IPD
+   admissions — the same chip classes as appointment statuses. */
+function opdTagClass(status) {
+  return {"Waiting": "tag-pending", "In Consultation": "tag-progress",
+    "Completed": "tag-done", "Cancelled": "tag-cancel",
+    "Admitted": "tag-progress", "Discharged": "tag-done"}[status] || "tag-nor";
 }
 
 function applyRoleVisibility() {
@@ -341,6 +359,7 @@ function openOp(op) {
     "holidays": renderHolidays,
     "notifications": renderNotifications,
     "lab": renderLab,
+    "opd-ipd": renderOpdIpd,
   })[op]();
 }
 
@@ -376,8 +395,7 @@ const NAV = [
   ] },
   { key: "departments", label: "Departments", icon: "building", view: "departments" },
   { key: "beds", label: "Bed & Ward Management", icon: "bed", op: "beds" },
-  { key: "opd", label: "OPD / IPD Management", icon: "clipboard", soon: true,
-    note: "OPD / IPD Management is part of the plan and comes in a later step. For now, patients are admitted through Bed & Ward Management and appointments through Schedule." },
+  { key: "opd", label: "OPD / IPD Management", icon: "clipboard", op: "opd-ipd" },
   { key: "lab", label: "Laboratory Management", icon: "flask", op: "lab" },
   { key: "pharmacy", label: "Pharmacy Management", icon: "pill", op: "pharmacy" },
   { key: "billing", label: "Billing & Payments", icon: "bill", op: "billing" },
@@ -559,11 +577,13 @@ function patientCard(p) {
       ${canDischarge ? `<button type="button" class="btn btn-primary" data-discharge-patient="${p.id}">Discharge</button>` : ""}
       <button type="button" class="btn btn-ghost" data-prescriptions-patient="${p.id}">Prescriptions</button>
       <button type="button" class="btn btn-ghost" data-lab-patient="${p.id}">Lab Tests</button>
+      <button type="button" class="btn btn-ghost" data-opd-patient="${p.id}">OPD / IPD</button>
     </div>
     <div data-discharge-slot="${p.id}"></div>
     <div data-edit-slot="${p.id}"></div>
     <div data-rx-slot="${p.id}"></div>
     <div data-lab-slot="${p.id}"></div>
+    <div data-opd-slot="${p.id}"></div>
   </div>`;
 }
 
@@ -672,6 +692,20 @@ function wirePatientCard(container, p) {
       if (slot.dataset.open === "1") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
       slot.dataset.open = "1";
       await renderLabSection(slot, p);
+    });
+  }
+  /* Step 15: OPD / IPD button — opens the OPD/IPD section under
+     the card (visit + admission history, register a visit, admit
+     to a bed). Discharge of an admitted patient goes through the
+     Discharge button above (Step 13 flow). */
+  const opdBtn = container.querySelector(`[data-opd-patient="${p.id}"]`);
+  if (opdBtn) {
+    opdBtn.addEventListener("click", async () => {
+      const slot = container.querySelector(`[data-opd-slot="${p.id}"]`);
+      if (!slot) return;
+      if (slot.dataset.open === "1") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
+      slot.dataset.open = "1";
+      await renderOpdIpdSection(slot, p);
     });
   }
   /* Step 13: discharge history — the latest discharge (if any) under
@@ -938,6 +972,177 @@ async function renderLabSection(slot, p) {
   }
 }
 
+/* Step 15 (OPD / IPD): one OPD visit as a table row. Start /
+   Complete is Admin or the visit's own Doctor (a Doctor only ever
+   sees their own visits' buttons); Cancel is Admin + Receptionist
+   + the visit's own Doctor; Generate Bill is Admin + Receptionist
+   and only on a Completed visit that has no bill yet. The server
+   enforces every rule — this only hides buttons. */
+function opdVisitRow(v, perms) {
+  const mine = !currentUser || !currentUser.doctor_id
+    || currentUser.doctor_id === v.doctor_id;
+  const when = v.date + (v.time ? ` ${v.time}` : "");
+  return `<tr><td>#${v.id}</td><td>${esc(when)}</td>
+    <td>${esc(v.patient_name)} (#${v.patient_id})</td>
+    <td>${esc(v.doctor_name)}</td><td>Rs ${v.fee}</td>
+    <td><span class="tag ${opdTagClass(v.status)}">${esc(v.status)}</span></td>
+    <td>${v.bill_id ? `Bill #${v.bill_id}` : "—"}${v.apt_id ? `<br><span class="muted">${esc(v.apt_id)}</span>` : ""}</td>
+    <td><div class="btn-row">
+      ${v.status === "Waiting" && perms.canStart && mine ? `<button type="button" class="btn btn-primary" data-opd-start="${v.id}">Start</button>` : ""}
+      ${v.status === "In Consultation" && perms.canComplete && mine ? `<button type="button" class="btn btn-primary" data-opd-complete="${v.id}">Complete</button>` : ""}
+      ${(v.status === "Waiting" || v.status === "In Consultation") && perms.canCancel && (currentUser.role !== "Doctor" || mine) ? `<button type="button" class="btn btn-danger" data-opd-cancel="${v.id}">Cancel</button>` : ""}
+      ${v.status === "Completed" && !v.bill_id && perms.canBill ? `<button type="button" class="btn btn-primary" data-opd-bill="${v.id}">Generate Bill</button>` : ""}
+    </div></td></tr>`;
+}
+
+/* Step 15: one IPD admission as a table row. */
+function ipdAdmissionRow(a) {
+  return `<tr><td>#${a.id}</td>
+    <td>${esc(a.patient_name)} (#${a.patient_id})</td>
+    <td>${esc(a.doctor_name)}</td>
+    <td>Bed ${a.bed_no} (${esc(a.ward)})</td>
+    <td>${esc(a.admission_date)}</td>
+    <td>${esc(a.discharged_at || "—")}</td>
+    <td><span class="tag ${opdTagClass(a.status)}">${esc(a.status)}</span></td>
+    <td>${a.discharge_id ? `Discharge #${a.discharge_id}` : "—"}</td></tr>`;
+}
+
+/* Step 15: wire the Start / Complete / Cancel / Generate Bill
+   buttons of OPD visit rows; onDone re-renders the list. */
+function wireOpdVisitButtons(container, onDone) {
+  const actions = [["[data-opd-start]", "start"], ["[data-opd-complete]", "complete"],
+    ["[data-opd-cancel]", "cancel"], ["[data-opd-bill]", "bill"]];
+  actions.forEach(([sel, action]) => {
+    container.querySelectorAll(sel).forEach((b) => {
+      b.addEventListener("click", async () => {
+        const id = b.dataset[`opd${action[0].toUpperCase()}${action.slice(1)}`];
+        const r = await api(`/api/opd/visits/${id}/${action}`, "POST", {});
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok && onDone) onDone();
+      });
+    });
+  });
+}
+
+/* Step 15: the OPD / IPD section under a patient card — their OPD
+   visit history (with Start / Complete / Cancel / Bill), a walk-in
+   register form, their IPD admission history, and an admit form.
+   Discharging an admitted patient goes through the Discharge button
+   on the card (Step 13 flow) — it closes the admission and frees
+   the bed. */
+async function renderOpdIpdSection(slot, p) {
+  const det = await api(`/api/patients/${p.id}`);
+  if (!det.ok) {
+    slot.innerHTML = `<div class="msg msg-err">${esc(errOf(det))}</div>`;
+    return;
+  }
+  const visits = det.opd_visits || [];
+  const admissions = det.ipd_admissions || [];
+  const canRegister = currentUser && ["Admin", "Doctor", "Receptionist"].includes(currentUser.role);
+  const canAdmit = currentUser && ["Admin", "Receptionist"].includes(currentUser.role);
+  const perms = {
+    canStart: currentUser && ["Admin", "Doctor"].includes(currentUser.role),
+    canComplete: currentUser && ["Admin", "Doctor"].includes(currentUser.role),
+    canCancel: currentUser && ["Admin", "Doctor", "Receptionist"].includes(currentUser.role),
+    canBill: currentUser && ["Admin", "Receptionist"].includes(currentUser.role),
+  };
+  const docs = state ? state.doctors : [];
+  const bedsRes = await api("/api/ipd/beds");
+  const freeBeds = bedsRes.ok ? (bedsRes.beds || []).filter((b) => b.free).map((b) => b.bed_no) : [];
+  slot.innerHTML = `
+    <div class="card" style="margin-top:12px">
+      <h3>OPD / IPD</h3>
+      <h3 style="margin-top:10px">OPD Visits</h3>
+      ${visits.length ? `<table class="tbl"><thead><tr>
+        <th>Visit</th><th>When</th><th>Patient</th><th>Doctor</th><th>Fee</th><th>Status</th><th>Bill</th><th>Actions</th>
+      </tr></thead><tbody>
+      ${visits.map((v) => opdVisitRow(v, perms)).join("")}
+      </tbody></table>` : `<p class="muted">No OPD visits for this patient yet.</p>`}
+      ${canRegister ? `
+      <form class="form-grid" data-opd-visit-form="${p.id}" style="margin-top:12px">
+        <h3>Register OPD Visit (Walk-in)</h3>
+        ${docs.length ? `
+        <div class="field"><label>Doctor</label>
+          <select name="doctor_id">
+            ${docs.map((d) => `<option value="${d.id}"${currentUser && currentUser.doctor_id === d.id ? " selected" : ""}>${esc(d.name)} (${esc(d.spec)}) — Rs ${d.fee}</option>`).join("")}
+          </select></div>` : `<p class="muted">No doctors yet — ask Admin to add one first.</p>`}
+        <div class="field"><label>Reason / complaint</label>
+          <input type="text" name="reason" placeholder="e.g. Fever for 3 days" required></div>
+        <div class="field-row">
+          <div class="field"><label>Appointment ID (optional)</label>
+            <input type="text" name="apt_id" placeholder="e.g. APT-0001"></div>
+          <div class="field"><label>Time (optional, HH:MM)</label>
+            <input type="text" name="time" placeholder="e.g. 15:30"></div>
+        </div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Register Visit</button></div>
+      </form>` : ""}
+      <h3 style="margin-top:14px">IPD Admissions</h3>
+      ${admissions.length ? `<table class="tbl"><thead><tr>
+        <th>Admission</th><th>Patient</th><th>Doctor</th><th>Bed</th><th>Admitted</th><th>Discharged</th><th>Status</th><th>Discharge</th>
+      </tr></thead><tbody>
+      ${admissions.map((a) => ipdAdmissionRow(a)).join("")}
+      </tbody></table>` : `<p class="muted">No IPD admissions for this patient yet.</p>`}
+      ${canAdmit ? (freeBeds.length ? `
+      <form class="form-grid" data-opd-admit-form="${p.id}" style="margin-top:12px">
+        <h3>Admit Patient (IPD)</h3>
+        <div class="field-row">
+          <div class="field"><label>Doctor</label>
+            <select name="doctor_id">
+              ${docs.map((d) => `<option value="${d.id}">${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
+            </select></div>
+          <div class="field"><label>Bed (free: ${freeBeds.join(", ")})</label>
+            <select name="bed_no">
+              ${freeBeds.map((b) => `<option value="${b}">Bed ${b}</option>`).join("")}
+            </select></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>Ward</label>
+            <select name="ward">
+              ${["General", "Male", "Female", "Children", "ICU"].map((w) => `<option>${w}</option>`).join("")}
+            </select></div>
+          <div class="field"><label>Reason / diagnosis</label>
+            <input type="text" name="reason" placeholder="e.g. Typhoid — needs IV fluids"></div>
+        </div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Admit Patient</button></div>
+      </form>
+      <p class="muted">Discharging an admitted patient goes through the Discharge button on the patient card — it closes the admission and frees the bed.</p>`
+      : `<p class="muted">No free beds right now — no admission can be made until a bed is freed.</p>`) : ""}
+    </div>`;
+  wireOpdVisitButtons(slot, () => renderOpdIpdSection(slot, p));
+  const visitForm = slot.querySelector(`[data-opd-visit-form="${p.id}"]`);
+  if (visitForm) {
+    visitForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = new FormData(visitForm);
+      const r = await api("/api/opd/visits", "POST", {
+        patient_id: p.id,
+        doctor_id: f.get("doctor_id"),
+        reason: (f.get("reason") || "").trim(),
+        apt_id: (f.get("apt_id") || "").trim() || null,
+        time: (f.get("time") || "").trim() || null,
+      });
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok) renderOpdIpdSection(slot, p);
+    });
+  }
+  const admitForm = slot.querySelector(`[data-opd-admit-form="${p.id}"]`);
+  if (admitForm) {
+    admitForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = new FormData(admitForm);
+      const r = await api("/api/ipd/admissions", "POST", {
+        patient_id: p.id,
+        doctor_id: f.get("doctor_id"),
+        bed_no: Number(f.get("bed_no")),
+        ward: f.get("ward"),
+        reason: (f.get("reason") || "").trim(),
+      });
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok) { await loadState(); renderOpdIpdSection(slot, p); }
+    });
+  }
+}
+
 /* Step 14: the full Laboratory view — the test catalogue (Admin
    adds / edits / deletes), an order form, and all lab orders with
    search + status filter. The sidebar "Soon" badge for Laboratory
@@ -1111,6 +1316,205 @@ async function renderLab() {
   };
   loadCatalogue();
   loadOrders();
+}
+
+/* Step 15: the full OPD / IPD view — OPD visits with search +
+   date / doctor / status filters and a walk-in register form, and
+   IPD admissions (current + history) with bed occupancy and an
+   admit form. The sidebar "Soon" badge for OPD / IPD is gone:
+   this view is real. */
+async function renderOpdIpd() {
+  const canRegister = currentUser && ["Admin", "Doctor", "Receptionist"].includes(currentUser.role);
+  const canAdmit = currentUser && ["Admin", "Receptionist"].includes(currentUser.role);
+  const perms = {
+    canStart: currentUser && ["Admin", "Doctor"].includes(currentUser.role),
+    canComplete: currentUser && ["Admin", "Doctor"].includes(currentUser.role),
+    canCancel: currentUser && ["Admin", "Doctor", "Receptionist"].includes(currentUser.role),
+    canBill: currentUser && ["Admin", "Receptionist"].includes(currentUser.role),
+  };
+  const docs = state ? state.doctors : [];
+  const now = new Date();
+  const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  body.innerHTML = `
+    <div id="opd-visits"><p class="muted">Loading OPD visits…</p></div>
+    <div id="ipd-admissions"><p class="muted">Loading IPD admissions…</p></div>`;
+  const loadVisits = async (q = "", status = "", date = todayLocal, doctorId = "") => {
+    const box = document.getElementById("opd-visits");
+    if (!box) return;
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (status) params.set("status", status);
+    if (date) params.set("date", date);
+    if (doctorId) params.set("doctor_id", doctorId);
+    const res = await api(`/api/opd/visits?${params.toString()}`);
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const visits = res.opd_visits || [];
+    box.innerHTML = `
+      <h3 style="margin:6px 0 8px">OPD Visits (${visits.length})</h3>
+      <div class="field-row" style="margin-bottom:12px">
+        <input type="text" id="opd-q" placeholder="Search patient name or reason…" value="${esc(q)}" style="flex:2">
+        <input type="date" id="opd-date" value="${esc(date)}" style="flex:1" title="Date (blank = all dates)">
+        <select id="opd-doctor" style="flex:1">
+          <option value="">All doctors</option>
+          ${docs.map((d) => `<option value="${d.id}"${doctorId === d.id ? " selected" : ""}>${esc(d.name)}</option>`).join("")}
+        </select>
+        <select id="opd-status" style="flex:1">
+          <option value="">All statuses</option>
+          ${["Waiting", "In Consultation", "Completed", "Cancelled"].map((s) => `<option value="${s}"${status === s ? " selected" : ""}>${s}</option>`).join("")}
+        </select>
+        <button type="button" id="opd-filter" class="btn btn-primary">Filter</button>
+      </div>
+      ${canRegister ? `
+      <form class="form-grid" id="f-opd-visit" style="margin-bottom:12px">
+        <h3>Register OPD Visit (Walk-in)</h3>
+        <div class="field-row">
+          <div class="field"><label>Patient ID</label>
+            <input type="number" name="patient_id" min="1" placeholder="e.g. 101" required></div>
+          <div class="field"><label>Doctor</label>
+            <select name="doctor_id">
+              ${docs.map((d) => `<option value="${d.id}"${currentUser && currentUser.doctor_id === d.id ? " selected" : ""}>${esc(d.name)} (${esc(d.spec)}) — Rs ${d.fee}</option>`).join("")}
+            </select></div>
+        </div>
+        <div class="field"><label>Reason / complaint</label>
+          <input type="text" name="reason" placeholder="e.g. Fever for 3 days" required></div>
+        <div class="field-row">
+          <div class="field"><label>Appointment ID (optional)</label>
+            <input type="text" name="apt_id" placeholder="e.g. APT-0001"></div>
+          <div class="field"><label>Time (optional, HH:MM)</label>
+            <input type="text" name="time" placeholder="e.g. 15:30"></div>
+        </div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Register Visit</button></div>
+      </form>` : ""}
+      ${visits.length ? `<table class="tbl"><thead><tr>
+        <th>Visit</th><th>When</th><th>Patient</th><th>Doctor</th><th>Fee</th><th>Status</th><th>Bill</th><th>Actions</th>
+      </tr></thead><tbody>
+      ${visits.map((v) => opdVisitRow(v, perms)).join("")}
+      </tbody></table>` : `<p class="muted">No OPD visits match these filters.</p>`}`;
+    const reload = () => loadVisits(
+      document.getElementById("opd-q").value,
+      document.getElementById("opd-status").value,
+      document.getElementById("opd-date").value,
+      document.getElementById("opd-doctor").value);
+    wireOpdVisitButtons(box, reload);
+    document.getElementById("opd-filter").addEventListener("click", reload);
+    const form = box.querySelector("#f-opd-visit");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const r = await api("/api/opd/visits", "POST", {
+          patient_id: Number(f.get("patient_id")),
+          doctor_id: f.get("doctor_id"),
+          reason: (f.get("reason") || "").trim(),
+          apt_id: (f.get("apt_id") || "").trim() || null,
+          time: (f.get("time") || "").trim() || null,
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadVisits("", "", todayLocal, "");
+      });
+    }
+  };
+  const loadAdmissions = async (q = "", status = "") => {
+    const box = document.getElementById("ipd-admissions");
+    if (!box) return;
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (status) params.set("status", status);
+    const [bedsRes, res] = await Promise.all([
+      api("/api/ipd/beds"),
+      api(`/api/ipd/admissions?${params.toString()}`),
+    ]);
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const beds = bedsRes.ok ? (bedsRes.beds || []) : [];
+    const freeBeds = beds.filter((b) => b.free).map((b) => b.bed_no);
+    const rows = res.ipd_admissions || [];
+    const current = rows.filter((a) => a.status === "Admitted");
+    const history = rows.filter((a) => a.status === "Discharged");
+    box.innerHTML = `
+      <h3 style="margin:14px 0 8px">IPD Admissions — Bed Occupancy (${beds.length - freeBeds.length} / ${beds.length} occupied)</h3>
+      ${beds.length ? `<table class="tbl"><thead><tr>
+        <th>Bed</th><th>Patient</th><th>Ward</th><th>Admission</th>
+      </tr></thead><tbody>
+      ${beds.map((b) => `<tr><td>Bed ${b.bed_no}</td>
+        <td>${b.free ? "Free" : esc(b.patient_name || "") + ` (#${b.patient_id})`}</td>
+        <td>${esc(b.ward)}</td>
+        <td>${b.admission_id ? `#${b.admission_id}` : "—"}</td></tr>`).join("")}
+      </tbody></table>` : `<p class="muted">No bed data.</p>`}
+      <div class="field-row" style="margin:12px 0">
+        <input type="text" id="ipd-q" placeholder="Search patient name or ward…" value="${esc(q)}" style="flex:1">
+        <select id="ipd-status" style="flex:1">
+          <option value="">All statuses</option>
+          ${["Admitted", "Discharged"].map((s) => `<option value="${s}"${status === s ? " selected" : ""}>${s}</option>`).join("")}
+        </select>
+        <button type="button" id="ipd-filter" class="btn btn-primary">Filter</button>
+      </div>
+      ${canAdmit ? (freeBeds.length ? `
+      <form class="form-grid" id="f-ipd-admit" style="margin-bottom:12px">
+        <h3>Admit Patient (IPD)</h3>
+        <div class="field-row">
+          <div class="field"><label>Patient ID</label>
+            <input type="number" name="patient_id" min="1" placeholder="e.g. 101" required></div>
+          <div class="field"><label>Doctor</label>
+            <select name="doctor_id">
+              ${docs.map((d) => `<option value="${d.id}">${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
+            </select></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>Bed (free: ${freeBeds.join(", ")})</label>
+            <select name="bed_no">
+              ${freeBeds.map((b) => `<option value="${b}">Bed ${b}</option>`).join("")}
+            </select></div>
+          <div class="field"><label>Ward</label>
+            <select name="ward">
+              ${["General", "Male", "Female", "Children", "ICU"].map((w) => `<option>${w}</option>`).join("")}
+            </select></div>
+        </div>
+        <div class="field"><label>Reason / diagnosis</label>
+          <input type="text" name="reason" placeholder="e.g. Typhoid — needs IV fluids"></div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Admit Patient</button></div>
+      </form>
+      <p class="muted">Discharging an admitted patient goes through Discharge (Patient Management → Find Patient → Discharge) — it closes the admission and frees the bed.</p>`
+      : `<p class="muted">No free beds right now — no admission can be made until a bed is freed.</p>`) : ""}
+      <h3 style="margin:14px 0 8px">Current Admissions (${current.length})</h3>
+      ${current.length ? `<table class="tbl"><thead><tr>
+        <th>Admission</th><th>Patient</th><th>Doctor</th><th>Bed</th><th>Admitted</th><th>Discharged</th><th>Status</th><th>Discharge</th>
+      </tr></thead><tbody>
+      ${current.map((a) => ipdAdmissionRow(a)).join("")}
+      </tbody></table>` : `<p class="muted">No patients are admitted right now.</p>`}
+      ${history.length ? `<h3 style="margin:14px 0 8px">Past Admissions (${history.length})</h3>
+      <table class="tbl"><thead><tr>
+        <th>Admission</th><th>Patient</th><th>Doctor</th><th>Bed</th><th>Admitted</th><th>Discharged</th><th>Status</th><th>Discharge</th>
+      </tr></thead><tbody>
+      ${history.map((a) => ipdAdmissionRow(a)).join("")}
+      </tbody></table>` : ""}`;
+    document.getElementById("ipd-filter").addEventListener("click", () => loadAdmissions(
+      document.getElementById("ipd-q").value,
+      document.getElementById("ipd-status").value));
+    const form = box.querySelector("#f-ipd-admit");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const r = await api("/api/ipd/admissions", "POST", {
+          patient_id: Number(f.get("patient_id")),
+          doctor_id: f.get("doctor_id"),
+          bed_no: Number(f.get("bed_no")),
+          ward: f.get("ward"),
+          reason: (f.get("reason") || "").trim(),
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { await loadState(); loadAdmissions(); }
+      });
+    }
+  };
+  loadVisits();
+  loadAdmissions();
 }
 
 function renderFindPatient(msg = "", ok = true) {
@@ -2822,6 +3226,11 @@ async function renderReports() {
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Lab Revenue (Completed Orders)</span><span class="stat-num">Rs ${r.lab.revenue}</span></div></div>
       <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Lab Tests Ordered</span><span class="stat-num">${r.lab.ordered}</span></div></div>
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Lab Samples Collected / Cancelled</span><span class="stat-num">${r.lab.collected} / ${r.lab.cancelled}</span></div></div>` : ""}
+      ${r.opd_ipd ? `
+      <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">OPD Visits (in Period)</span><span class="stat-num">${r.opd_ipd.opd_total}</span></div></div>
+      <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">OPD Visits Completed</span><span class="stat-num">${r.opd_ipd.opd_completed}</span></div></div>
+      <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">OPD Waiting / In Consultation</span><span class="stat-num">${r.opd_ipd.opd_waiting} / ${r.opd_ipd.opd_in_consultation}</span></div></div>
+      <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Current Admissions / Bed Occupancy</span><span class="stat-num">${r.opd_ipd.admissions_current} / ${r.opd_ipd.bed_occupancy_pct}%</span></div></div>` : ""}
     </div>
     <div class="btn-row" style="margin-bottom:14px">
       <a class="btn btn-ghost" href="/api/reports/analytics.csv?${qs}" style="text-decoration:none">Export CSV ↓</a>
