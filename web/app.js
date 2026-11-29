@@ -89,6 +89,13 @@ const OP_PERMS = {
      only. The server enforces it; the forms just hide those
      buttons. */
   "wards": ["Admin", "Doctor", "Receptionist"],
+  /* Step 19 (OPD Display): every role may open the control view —
+     a Doctor linked to one doctor only controls their own queue
+     (the buttons for other doctors are hidden). Calling the next
+     token, calling it again and completing it is Admin +
+     Receptionist for any doctor, Doctor only for their own queue.
+     The server enforces it; the TV screen itself needs no login. */
+  "opd-display": ["Admin", "Doctor", "Receptionist"],
 };
 
 function canUse(op) {
@@ -302,6 +309,7 @@ const OPS = {
   "staff": ["Staff Management", "Non-doctor staff — roles, shifts, departments and status"],
   "records": ["Medical Records", "One patient's full history timeline + the doctor's clinical entries"],
   "wards": ["Wards", "Wards with their beds — occupancy, add/move/remove beds"],
+  "opd-display": ["OPD Display", "Live waiting-room queue — call next, call again, complete"],
   "schedule": ["Schedule", "Appointments by date — today or any day"],
   "all-appointments": ["All Appointments", "Search, filter, sort and export every appointment"],
   "availability": ["Doctor Availability", "Working days, hours, breaks, slots and leave per doctor"],
@@ -338,6 +346,7 @@ const OP_NAV = {
   "users": "settings", "dashboard": "dashboard",
   "notifications": "notifications", "lab": "lab",
   "staff": "staff", "records": "records", "wards": "wards",
+  "opd-display": "display",
 };
 function setActiveNav(key) {
   document.querySelectorAll("#side-nav .nav-item, #side-nav .nav-sub").forEach((el) => {
@@ -387,6 +396,7 @@ function openOp(op) {
     "staff": renderStaff,
     "records": renderRecords,
     "wards": renderWards,
+    "opd-display": renderOpdDisplay,
   })[op]();
 }
 
@@ -424,6 +434,7 @@ const NAV = [
   { key: "beds", label: "Bed & Ward Management", icon: "bed", op: "beds" },
   { key: "wards", label: "Wards", icon: "ward", op: "wards" },
   { key: "opd", label: "OPD / IPD Management", icon: "clipboard", op: "opd-ipd" },
+  { key: "display", label: "OPD Display", icon: "tv", op: "opd-display" },
   { key: "lab", label: "Laboratory Management", icon: "flask", op: "lab" },
   { key: "pharmacy", label: "Pharmacy Management", icon: "pill", op: "pharmacy" },
   { key: "billing", label: "Billing & Payments", icon: "bill", op: "billing" },
@@ -450,6 +461,8 @@ const ICONS = {
   chart: '<path d="M4 20V10M10 20V4M16 20v-8M22 20H2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   gear: '<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   bell: '<path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9M10 20a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  /* Step 19 (OPD Display): a TV screen with an antenna and a stand. */
+  tv: '<rect x="3" y="7" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 3l4 4 4-4M9 21h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
 };
 function navIcon(name) {
   return `<svg viewBox="0 0 24 24" class="nav-ic" aria-hidden="true">${ICONS[name] || ""}</svg>`;
@@ -2296,6 +2309,93 @@ function renderDoctors(msg = "", ok = true) {
       renderDoctors(msg, false);
     }
   });
+}
+
+/* Step 19 (OPD Display): the control view for the waiting-room
+   screen — the same live queue the TV shows (token + patient first
+   name only), with Call Next / Call Again / Complete buttons. A
+   Doctor linked to one doctor only gets buttons for their own
+   queue; Admin and Receptionist control every doctor. The view
+   refreshes itself every 5 seconds while it is open (the timer
+   stops itself once you leave the view). The TV screen itself
+   opens in a new tab — it needs no login. */
+async function renderOpdDisplay() {
+  const isDoctor = currentUser && currentUser.role === "Doctor";
+  const myDoctor = currentUser && currentUser.doctor_id;
+  body.innerHTML = `
+    <div class="btn-row" style="margin-bottom:12px">
+      <button type="button" class="btn btn-primary" id="display-open-tv">Open TV Screen</button>
+      <button type="button" class="btn btn-ghost" id="display-refresh">Refresh</button>
+      <span class="muted" id="display-updated"></span>
+    </div>
+    <div id="display-queue"><p class="muted">Loading queue…</p></div>`;
+  document.getElementById("display-open-tv").addEventListener("click",
+    () => window.open("/display.html", "_blank"));
+  const load = async () => {
+    const box = document.getElementById("display-queue");
+    if (!box) return;
+    const res = await api("/api/display/queue");
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const doctors = res.doctors || [];
+    const updated = document.getElementById("display-updated");
+    if (updated) {
+      updated.textContent = `Last updated: ${new Date().toLocaleTimeString()} — ${res.total_waiting || 0} waiting in total`;
+    }
+    box.innerHTML = doctors.length ? doctors.map((d) => {
+      const canControl = !isDoctor || !myDoctor || myDoctor === d.doctor_id;
+      const now = d.now_serving;
+      return `<div class="card" style="margin-bottom:12px">
+        <h3>${esc(d.doctor_name)} <span class="muted">(${esc(d.department || "")})</span></h3>
+        <p><b>Now serving:</b> ${now ? `<b style="font-size:20px">${esc(now.token)}</b> (${esc(now.first_name)})` : "— nobody being served —"}</p>
+        <p><b>Next:</b> ${d.next && d.next.length
+          ? d.next.map((n) => `${esc(n.token)} (${esc(n.first_name)}) — ${esc(n.status)}`).join(", ")
+          : "No patients waiting"}${d.waiting_count > (d.next || []).length ? ` (+${d.waiting_count - (d.next || []).length} more)` : ""}</p>
+        <p class="muted">${d.waiting_count} waiting</p>
+        ${canControl ? `<div class="btn-row">
+          <button type="button" class="btn btn-primary" data-display-next="${esc(d.doctor_id)}">Call Next</button>
+          ${now ? `
+          <button type="button" class="btn btn-ghost" data-display-again="${esc(d.doctor_id)}">Call Again</button>
+          <button type="button" class="btn btn-ghost" data-display-complete="${esc(d.doctor_id)}" data-display-token="${esc(now.token)}">Complete ${esc(now.token)}</button>` : ""}
+        </div>` : `<p class="muted">Doctors only control their own queue.</p>`}
+      </div>`;
+    }).join("") : `<p class="muted">No doctors yet — ask Admin to add one first.</p>`;
+    box.querySelectorAll("[data-display-next]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const r = await api("/api/display/call-next", "POST", { doctor_id: b.dataset.displayNext });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) load();
+      });
+    });
+    box.querySelectorAll("[data-display-again]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const r = await api("/api/display/call-again", "POST", { doctor_id: b.dataset.displayAgain });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) load();
+      });
+    });
+    box.querySelectorAll("[data-display-complete]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const r = await api("/api/display/complete", "POST", {
+          doctor_id: b.dataset.displayComplete,
+          token: b.dataset.displayToken,
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) load();
+      });
+    });
+  };
+  document.getElementById("display-refresh").addEventListener("click", load);
+  load();
+  const timer = setInterval(() => {
+    if (currentOp === "opd-display" && document.getElementById("display-queue")) {
+      load();
+    } else {
+      clearInterval(timer);
+    }
+  }, 5000);
 }
 
 /* Step 11 (Doctor Availability & Scheduling): working days, hours,

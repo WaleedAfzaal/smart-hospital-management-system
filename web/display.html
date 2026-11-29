@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OPD Display — City Care Hospital</title>
+<style>
+  /* Step 19: the waiting-room TV screen. Standalone page — no login,
+     no dashboard code, no dependencies. Big high-contrast dark
+     screen, readable from across the room. It refreshes itself
+     every 5 seconds from GET /api/display/queue (public, token +
+     patient FIRST name only — no private data ever reaches it). */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: #0b1220;
+    color: #f1f5f9;
+    font-family: Arial, Helvetica, sans-serif;
+    padding: 18px 26px 12px;
+  }
+  header { text-align: center; border-bottom: 3px solid #2563eb; padding-bottom: 12px; }
+  header h1 { font-size: 44px; letter-spacing: 1px; color: #ffffff; }
+  header p { font-size: 22px; color: #93c5fd; margin-top: 4px; }
+  #clock { font-size: 20px; color: #cbd5e1; margin-top: 6px; }
+  #boards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+    gap: 18px;
+    margin-top: 18px;
+  }
+  .panel {
+    background: #111c33;
+    border: 2px solid #1e3a5f;
+    border-radius: 14px;
+    padding: 18px 20px 14px;
+  }
+  .panel h2 { font-size: 28px; color: #bfdbfe; }
+  .panel .dept { font-size: 19px; color: #94a3b8; margin-top: 2px; }
+  .now-label {
+    font-size: 18px; letter-spacing: 2px; color: #fbbf24;
+    margin-top: 16px; text-transform: uppercase;
+  }
+  .now-token { font-size: 96px; font-weight: bold; line-height: 1.05; color: #4ade80; }
+  .now-name { font-size: 30px; color: #e2e8f0; margin-top: 2px; }
+  .now-none { font-size: 34px; color: #64748b; margin-top: 10px; }
+  .next-label {
+    font-size: 17px; letter-spacing: 2px; color: #93c5fd;
+    margin-top: 18px; text-transform: uppercase;
+  }
+  .next-list { list-style: none; margin-top: 6px; }
+  .next-list li {
+    font-size: 26px; padding: 6px 0;
+    border-top: 1px solid #1e3a5f; color: #e2e8f0;
+  }
+  .next-list li .tok { font-weight: bold; color: #fbbf24; margin-right: 10px; }
+  .next-list li .st { font-size: 18px; color: #94a3b8; float: right; }
+  .next-none { font-size: 22px; color: #64748b; margin-top: 8px; }
+  .waiting { font-size: 18px; color: #94a3b8; margin-top: 12px; }
+  #empty {
+    text-align: center; font-size: 34px; color: #94a3b8;
+    margin-top: 60px; line-height: 1.5;
+  }
+  #error {
+    display: none; text-align: center; font-size: 24px; color: #fca5a5;
+    background: #450a0a; border: 2px solid #991b1b; border-radius: 10px;
+    padding: 14px; margin-top: 18px;
+  }
+  footer {
+    margin-top: 18px; display: flex; justify-content: space-between;
+    align-items: center; flex-wrap: wrap; gap: 10px;
+    border-top: 1px solid #1e3a5f; padding-top: 10px;
+  }
+  footer .muted { font-size: 16px; color: #64748b; }
+  #sound-btn {
+    font-size: 20px; padding: 10px 18px; border-radius: 10px;
+    border: 2px solid #2563eb; background: #1e3a8a; color: #fff;
+    cursor: pointer;
+  }
+  #sound-btn.on { background: #166534; border-color: #22c55e; }
+</style>
+</head>
+<body>
+<header>
+  <h1>City Care Hospital</h1>
+  <p>OPD — Now Serving / Abhi token chal raha hai</p>
+  <div id="clock"></div>
+</header>
+<div id="error">Server se connect nahi ho raha — terminal mein 'python server.py' chalao, phir page refresh karo.</div>
+<main id="boards"></main>
+<div id="empty" style="display:none">Koi mareez intezar mein nahi hai.<br>No patients waiting.</div>
+<footer>
+  <span class="muted" id="updated"></span>
+  <button type="button" id="sound-btn">🔇 Sound: OFF</button>
+</footer>
+<script>
+  /* Step 19: the TV screen polls the public queue every 5 seconds.
+     Nothing here needs a login, and nothing private ever arrives —
+     the payload carries only token + patient FIRST name per doctor.
+     The sound toggle is OFF by default; when ON, the browser's own
+     voice announces a new token in Roman Urdu words
+     ("Token E-3, Dr. Tariq ke paas jayen"). No audio files. */
+  var soundOn = false;
+  var lastServed = {}; /* doctor name -> token */
+  var boardsEl = document.getElementById("boards");
+  var emptyEl = document.getElementById("empty");
+  var errorEl = document.getElementById("error");
+  var updatedEl = document.getElementById("updated");
+  var soundBtn = document.getElementById("sound-btn");
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+    });
+  }
+
+  function speak(text) {
+    if (!soundOn || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    } catch (e) { /* voice not available — the screen still works */ }
+  }
+
+  function render(data) {
+    var doctors = data.doctors || [];
+    var html = "";
+    var announcements = [];
+    doctors.forEach(function (d) {
+      var now = d.now_serving;
+      var prev = lastServed[d.doctor_name];
+      if (now && now.token !== prev) {
+        announcements.push("Token " + now.token + ", Dr. " + d.doctor_name.replace(/^Dr\.\s*/i, "") + " ke paas jayen");
+      }
+      lastServed[d.doctor_name] = now ? now.token : null;
+      html += '<section class="panel"><h2>' + esc(d.doctor_name) + '</h2>'
+        + '<div class="dept">' + esc(d.department || "") + '</div>'
+        + '<div class="now-label">Now Serving</div>';
+      if (now) {
+        html += '<div class="now-token">' + esc(now.token) + '</div>'
+          + '<div class="now-name">' + esc(now.first_name) + '</div>';
+      } else {
+        html += '<div class="now-none">— Free —</div>';
+      }
+      html += '<div class="next-label">Next</div>';
+      if (d.next && d.next.length) {
+        html += '<ul class="next-list">' + d.next.map(function (n) {
+          return '<li><span class="tok">' + esc(n.token) + '</span>'
+            + esc(n.first_name)
+            + '<span class="st">' + esc(n.status) + '</span></li>';
+        }).join("") + '</ul>';
+      } else {
+        html += '<div class="next-none">No patients waiting</div>';
+      }
+      html += '<div class="waiting">' + d.waiting_count + ' waiting</div></section>';
+    });
+    boardsEl.innerHTML = html;
+    emptyEl.style.display = (doctors.length === 0) ? "block" : "none";
+    announcements.forEach(speak);
+  }
+
+  async function load() {
+    try {
+      var res = await fetch("/api/display/queue");
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      var data = await res.json();
+      errorEl.style.display = "none";
+      render(data);
+      updatedEl.textContent = "Last updated: " + new Date().toLocaleTimeString()
+        + "  •  " + (data.total_waiting || 0) + " waiting in total";
+    } catch (e) {
+      errorEl.style.display = "block";
+    }
+  }
+
+  function tickClock() {
+    document.getElementById("clock").textContent =
+      new Date().toLocaleDateString() + "  •  " + new Date().toLocaleTimeString();
+  }
+
+  soundBtn.addEventListener("click", function () {
+    soundOn = !soundOn;
+    soundBtn.textContent = soundOn ? "🔊 Sound: ON" : "🔇 Sound: OFF";
+    soundBtn.classList.toggle("on", soundOn);
+    if (soundOn) speak("OPD display ki awaz on hai.");
+  });
+
+  tickClock();
+  setInterval(tickClock, 1000);
+  load();
+  setInterval(load, 5000);
+</script>
+</body>
+</html>

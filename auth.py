@@ -158,6 +158,13 @@ PERMISSIONS = {
     # or removing beds, is Admin only.
     "view_wards": {"Admin", "Doctor", "Receptionist"},
     "manage_wards": {"Admin"},
+    # Step 19 (OPD Display Screen): viewing the live queue is every
+    # role (a Doctor only ever controls their own queue — the fine
+    # rule lives in Hospital.call_next / call_again); calling the
+    # next token, calling it again and completing it is Admin +
+    # Receptionist for any doctor, Doctor only for their own queue.
+    "view_opd_display": {"Admin", "Doctor", "Receptionist"},
+    "call_display_token": {"Admin", "Doctor", "Receptionist"},
     "view_lab": {"Admin", "Doctor", "Receptionist"},
 }
 

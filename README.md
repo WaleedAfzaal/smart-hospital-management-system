@@ -489,6 +489,39 @@ Admin must move its beds out first.
   are migrated on first load: the old beds 1–10 are assigned to
   the default wards and existing admissions keep working.
 
+## OPD Display Screen
+
+The waiting-room TV screen. It shows, per doctor, which token is
+being served now (big, green) and which tokens are next — and the
+receptionist calls the next token from the counter. Call Next takes
+the first waiting appointment for a doctor — Emergency tokens
+first, then earliest time, then token order — and moves it to In
+Progress (recorded in the status history like every other status
+change). If the doctor is already serving a token, Call Next
+refuses and names it — complete it first. Call Again re-announces
+the token being served without changing anything. Completing the
+token frees the doctor for the next call.
+
+- **TV screen:** open `display.html` in any browser pointed at the
+  running server (e.g. `http://localhost:8000/display.html`) — no
+  login needed, it is a public page that refreshes itself every 5
+  seconds. Big high-contrast dark screen with the hospital name on
+  top, one panel per doctor (Now Serving token huge + first name,
+  Next tokens below), and a friendly "No patients waiting" state
+  when the queue is empty. A sound toggle (OFF by default) makes
+  the browser's own voice announce a new token in Roman Urdu
+  words ("Token E-3, Dr. Tariq ke paas jayen") — no audio files.
+  The screen only ever receives token + patient FIRST name — no
+  phone numbers, no full names, no ages, no fees, no bills — so
+  the public endpoint behind it is safe without a login.
+- **CLI:** menu **33. OPD Display** (live queue per doctor, Call
+  Next, Call Again, complete the token being served — Admin and
+  Receptionist for any doctor, a Doctor only for their own queue).
+- **Dashboard:** the sidebar **OPD Display** control view — the
+  same live queue with Call Next / Call Again / Complete buttons
+  (a Doctor only gets buttons for their own queue) plus an "Open
+  TV Screen" button, refreshing itself every 5 seconds while open.
+
 ## Quick Start
 
 1. Clone the repository:

@@ -240,6 +240,31 @@ a patient is now ward-first: ``POST /api/ipd/admissions`` takes
 /api/ipd/beds`` now groups the beds by ward with per-ward totals,
 and the analytics report's \"opd_ipd\" block carries the same
 per-ward breakdown (CSV and PDF exports include it too).
+
+Step 19 (OPD Display Screen): the waiting-room TV screen —
+``GET /api/display/queue`` is PUBLIC (no login — a TV screen
+cannot log in) and read-only, and returns only what a waiting
+room may see: per doctor (name, department) the now-serving
+token + the patient's FIRST name, and the next up to 5 waiting
+tokens (token + first name + status), plus the total waiting
+count — no phone numbers, no full names, no ages, no fees, no
+bills. It is the ONLY public endpoint; everything else still
+needs a login. ``POST /api/display/call-next`` calls the next
+token for a doctor (Emergency first, then earliest time, then
+token order — the next waiting appointment moves to In Progress,
+recorded in the status history; refused with a 400 while the
+doctor is already serving a token or when nobody is waiting),
+``POST /api/display/call-again`` re-announces the token being
+served without changing its status, and ``POST
+/api/display/complete`` completes the token being served (by
+APT ID, or by doctor ID + token — the same status change as
+elsewhere). All three POSTs need a login: Admin and
+Receptionist for any doctor, a Doctor only for their own queue
+(403 otherwise). The TV screen itself is ``web/display.html`` —
+a standalone page that refreshes itself every 5 seconds from
+the public endpoint, with an optional sound toggle (off by
+default) that announces a new token in Roman Urdu words through
+the browser's own voice.
 """
 
 import argparse
@@ -642,7 +667,16 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
             return
 
         if path.startswith("/api/"):
-            # Every API call needs a login — no session, no data.
+            # Step 19: the waiting-room TV screen cannot log in — the
+            # display queue is the ONLY public endpoint. It is
+            # read-only and returns only token + patient FIRST name
+            # per doctor (no phone, no full name, no age, no bills).
+            if path == "/api/display/queue":
+                with state_lock:
+                    return self._send_json({
+                        "ok": True,
+                        **hospital.display_queue_public()})
+            # Every other API call needs a login — no session, no data.
             user = _session_user(self)
             if user is None:
                 return self._send_json(
@@ -3133,6 +3167,117 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "message": f"Status updated: {token} is now {updated['status']}.",
                     "appointment": updated,
                     "history": hospital.appointment_history(doc_id, token),
+                })
+
+            # ---- Step 19: OPD display — call the next token for a
+            # doctor. Admin/Receptionist: any doctor. Doctor: only
+            # their own queue — Hospital.call_next enforces it (403).
+            # A 400 says plainly why nothing was called (already
+            # serving a token, or nobody waiting).
+            if path == "/api/display/call-next":
+                if not can(role, "call_display_token"):
+                    return self._forbidden(role)
+                doc_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doc_id:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor ID is required."},
+                        400)
+                try:
+                    called = hospital.call_next(
+                        doc_id, changed_by=self._user["username"],
+                        role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Now serving {called['token']} "
+                               f"({called['patient_name']}) with "
+                               f"{called['doctor_name']}.",
+                    "appointment": called,
+                })
+
+            # ---- Step 19: OPD display — call the token being served
+            # again (re-announce it). Nothing changes: no status
+            # change, no history row. A 400 when nobody is being
+            # served right now.
+            if path == "/api/display/call-again":
+                if not can(role, "call_display_token"):
+                    return self._forbidden(role)
+                doc_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doc_id:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor ID is required."},
+                        400)
+                try:
+                    serving = hospital.call_again(
+                        doc_id, role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Calling again: {serving['token']} "
+                               f"({serving['patient_name']}) — "
+                               f"{serving['doctor_name']} ke paas "
+                               "jayen.",
+                    "appointment": serving,
+                })
+
+            # ---- Step 19: OPD display — complete the token being
+            # served, the same status change as elsewhere
+            # (Completed). Takes an APT ID, or a doctor ID + token.
+            # Admin/Receptionist: any doctor. Doctor: only their own
+            # queue — Hospital.update_status enforces it (403).
+            if path == "/api/display/complete":
+                if not can(role, "call_display_token"):
+                    return self._forbidden(role)
+                apt_id = str(data.get("apt_id", "")).strip()
+                doc_id = str(data.get("doctor_id", "")).strip().upper()
+                token = str(data.get("token", "")).strip().upper()
+                if apt_id:
+                    doc, appt = hospital.get_appointment_by_id(apt_id)
+                    if doc is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Appointment not found."}, 404)
+                    doc_id, token = doc["id"], appt["token"]
+                elif doc_id and token:
+                    appt = hospital.get_appointment(doc_id, token)
+                    if appt is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Appointment not found."}, 404)
+                else:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Send an APT ID, or a doctor ID and "
+                                  "a token."}, 400)
+                try:
+                    updated = hospital.update_status(
+                        doc_id, token, "Completed",
+                        changed_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"{updated['token']} completed — "
+                               f"{updated['doctor_name']} is free "
+                               "for the next token.",
+                    "appointment": updated,
                 })
 
             # ---- Step 9: edit an appointment's date/time/type/

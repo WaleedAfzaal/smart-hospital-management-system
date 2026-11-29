@@ -224,6 +224,24 @@ def validate_patient_details(name, age, problem):
 # a new booking at the same date/time is allowed after one of these.
 _INACTIVE_STATUSES = ("Cancelled", "No Show")
 
+# Step 19 (OPD Display): the statuses that count as "waiting to be
+# called" on the waiting-room screen.
+WAITING_STATUSES = ("Pending", "Confirmed", "Checked In")
+
+
+def _first_name(name):
+    """A patient's first name only — the waiting-room screen never
+    shows a full name (privacy: no full name, no phone, no age)."""
+    parts = str(name or "").strip().split()
+    return parts[0] if parts else "—"
+
+
+def _display_order(appt):
+    """Call order for the display: Emergency tokens first, then
+    earliest time (no fixed time goes last), then token order."""
+    return (0 if appt["emergency"] else 1,
+            appt["appt_time"] or "99:99", appt["token"])
+
 
 def _row_status(row):
     """An appointment heap row's status — "Pending" when the row was
@@ -2490,6 +2508,161 @@ class Hospital:
         if doctor_id.upper() not in self.doctors_map:
             raise ValueError("Doctor not found.")
         return self.appointments_for_date(date, doctor_id)
+
+    # ------------------------------------------------ Step 19: OPD display
+    def display_queue(self, date=None, doctor_id=None):
+        """The live waiting-room queue for ``date`` (today by default),
+        per doctor.
+
+        Each doctor's entry carries the appointment currently
+        ``In Progress`` (``now_serving``, at most one — if somehow
+        two are In Progress the first in call order is shown), the
+        next up to 5 waiting appointments (``next``) and the total
+        waiting count. Waiting means status Pending, Confirmed or
+        Checked In, in call order: Emergency tokens first, then
+        earliest time (no fixed time goes last), then token order.
+        Appointments booked before Step 4 have no scheduled date and
+        never appear in a dated view — the same rule as the Schedule
+        view. ``doctor_id`` limits the list to one doctor.
+        """
+        if date is None:
+            date = datetime.date.today().isoformat()
+        else:
+            date, _ = validate_appt_datetime(date, None)
+        out = []
+        for doc in sorted(self.doctors_map.values(),
+                          key=lambda d: d["id"]):
+            if doctor_id is not None \
+                    and doc["id"] != str(doctor_id).upper():
+                continue
+            todays = self.appointments_for_date(date, doc["id"])
+            in_progress = sorted(
+                (a for a in todays if a["status"] == "In Progress"),
+                key=_display_order)
+            waiting = sorted(
+                (a for a in todays
+                 if a["status"] in WAITING_STATUSES),
+                key=_display_order)
+            out.append({
+                "doctor_id": doc["id"],
+                "doctor_name": doc["name"],
+                "department": doc["spec"],
+                "now_serving": in_progress[0] if in_progress else None,
+                "next": waiting[:5],
+                "waiting_count": len(waiting),
+            })
+        return out
+
+    def display_queue_public(self, date=None):
+        """The waiting-room TV payload — ONLY what a waiting room
+        may see: per doctor (id, name, department) the now-serving
+        token + the patient's FIRST name, and the next up to 5 waiting
+        tokens (token + first name + status), plus the total waiting
+        count. No phone numbers, no full names, no ages, no fees, no
+        bills, no other patient data — so this endpoint is safe to
+        serve without a login (a TV screen cannot log in). The
+        doctor id rides along so the dashboard's control buttons
+        know which queue to call — it is not patient data.
+        """
+        if date is None:
+            date = datetime.date.today().isoformat()
+        else:
+            date, _ = validate_appt_datetime(date, None)
+        doctors = []
+        total_waiting = 0
+        for entry in self.display_queue(date):
+            now = entry["now_serving"]
+            doctors.append({
+                "doctor_id": entry["doctor_id"],
+                "doctor_name": entry["doctor_name"],
+                "department": entry["department"],
+                "now_serving": (
+                    {"token": now["token"],
+                     "first_name": _first_name(now["patient_name"])}
+                    if now else None),
+                "next": [{"token": a["token"],
+                          "first_name": _first_name(a["patient_name"]),
+                          "status": a["status"]}
+                         for a in entry["next"]],
+                "waiting_count": entry["waiting_count"],
+            })
+            total_waiting += entry["waiting_count"]
+        return {"date": date, "doctors": doctors,
+                "total_waiting": total_waiting}
+
+    def _display_doctor(self, doc_id, role="Admin",
+                        user_doctor_id=None):
+        """The doctor for a display action — or the reason it cannot
+        happen. A Doctor may only call tokens in their OWN queue
+        (their linked doctor; a Doctor with no link may use any
+        queue) — Admin and Receptionist may call any queue.
+        """
+        doc = self.doctors_map.get(str(doc_id or "").upper())
+        if not doc:
+            raise ValueError("Doctor not found.")
+        if role == "Doctor":
+            if (user_doctor_id is not None
+                    and user_doctor_id.upper() != doc["id"]):
+                raise PermissionError(
+                    "Doctors can only call tokens in their own queue.")
+        elif role not in ("Admin", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot call display tokens.")
+        return doc
+
+    def call_next(self, doc_id, changed_by="system", role="Admin",
+                  user_doctor_id=None):
+        """Call the next token for ``doc_id`` — the first waiting
+        appointment (Emergency first, then earliest time, then token
+        order) moves to In Progress, recorded in the status history
+        like every other status change.
+
+        Raises ValueError when the doctor is already serving a token
+        (complete it first), when nobody is waiting, or for an
+        unknown doctor; PermissionError when a Doctor calls another
+        doctor's queue. Returns the called appointment.
+        """
+        doc = self._display_doctor(doc_id, role, user_doctor_id)
+        today = datetime.date.today().isoformat()
+        todays = self.appointments_for_date(today, doc["id"])
+        in_progress = [a for a in todays
+                       if a["status"] == "In Progress"]
+        if in_progress:
+            raise ValueError(
+                f"{doc['name']} is already serving "
+                f"{in_progress[0]['token']} — complete it first.")
+        waiting = sorted(
+            (a for a in todays if a["status"] in WAITING_STATUSES),
+            key=_display_order)
+        if not waiting:
+            raise ValueError(
+                f"No patients waiting for {doc['name']}.")
+        return self.update_status(
+            doc["id"], waiting[0]["token"], "In Progress",
+            changed_by=changed_by, role=role,
+            user_doctor_id=user_doctor_id)
+
+    def call_again(self, doc_id, role="Admin", user_doctor_id=None):
+        """Re-announce the token a doctor is currently serving —
+        the appointment now In Progress — WITHOUT changing its
+        status (no history row, nothing moves).
+
+        Raises ValueError when nobody is being served right now or
+        for an unknown doctor; PermissionError when a Doctor calls
+        another doctor's queue. Returns the appointment being
+        served.
+        """
+        doc = self._display_doctor(doc_id, role, user_doctor_id)
+        today = datetime.date.today().isoformat()
+        todays = self.appointments_for_date(today, doc["id"])
+        in_progress = sorted(
+            (a for a in todays if a["status"] == "In Progress"),
+            key=_display_order)
+        if not in_progress:
+            raise ValueError(
+                f"No token is being served for {doc['name']} "
+                "right now.")
+        return in_progress[0]
 
     # ------------------------------------------------ Step 11: availability & scheduling
     def check_availability(self, doc_id, appt_date, appt_time,
@@ -6217,6 +6390,94 @@ def wards_menu(hosp, role, user):
             print(f"  Bed {bed_no} removed.")
 
 
+def _print_display_queue(hosp):
+    """The live waiting-room queue, per doctor — now serving +
+    next tokens (first names only, like the TV screen). Returns
+    the queue so the menu can offer actions on it."""
+    queue = hosp.display_queue()
+    total = sum(q["waiting_count"] for q in queue)
+    print(f"  Today — {total} patient(s) waiting:")
+    if not queue:
+        print("  No doctors yet — ask Admin to add one first.")
+        return queue
+    for q in queue:
+        now = q["now_serving"]
+        now_txt = (f"NOW SERVING: {now['token']} "
+                   f"({_first_name(now['patient_name'])})"
+                   if now else "nobody being served")
+        nxt = ", ".join(
+            f"{a['token']} ({_first_name(a['patient_name'])})"
+            for a in q["next"])
+        more = (f" +{q['waiting_count'] - len(q['next'])} more"
+                if q["waiting_count"] > len(q["next"]) else "")
+        print(f"  {q['doctor_name']} ({q['department']}) — {now_txt}"
+              + (f" | Next: {nxt}{more}"
+                 if nxt else " | No patients waiting"))
+    return queue
+
+
+def opd_display_menu(hosp, role, user):
+    """OPD Display (Step 19, menu 33): the live waiting-room queue
+    per doctor — now serving + next tokens — with Call Next,
+    Call Again and Complete. Admin and Receptionist may call any
+    doctor's queue; a Doctor only their own (a Doctor with no
+    linked doctor sees every queue, like elsewhere).
+    """
+    while True:
+        print("\n  --- OPD Display (live queue) ---")
+        _print_display_queue(hosp)
+        print("  1. Call Next")
+        print("  2. Call Again")
+        print("  3. Complete the token being served")
+        print("  4. Refresh")
+        print("  5. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "5":
+            return
+        if opt == "4":
+            continue
+        if opt not in ("1", "2", "3"):
+            print("  Pick 1-5.")
+            continue
+        doc_id = input("  Doctor ID: ").strip().upper()
+        if not doc_id:
+            print("  Doctor ID is required.")
+            continue
+        if role == "Doctor" and user.get("doctor_id") \
+                and user["doctor_id"].upper() != doc_id:
+            print("  Doctors can only call tokens in their own queue.")
+            continue
+        try:
+            if opt == "1":
+                called = hosp.call_next(
+                    doc_id, changed_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+                print(f"  Now serving {called['token']} "
+                      f"({called['patient_name']}) with "
+                      f"{called['doctor_name']}.")
+            elif opt == "2":
+                serving = hosp.call_again(
+                    doc_id, role=role,
+                    user_doctor_id=user.get("doctor_id"))
+                print(f"  Calling again: {serving['token']} "
+                      f"({serving['patient_name']}) — "
+                      f"{serving['doctor_name']} ke paas jayen.")
+            else:
+                serving = hosp.call_again(
+                    doc_id, role=role,
+                    user_doctor_id=user.get("doctor_id"))
+                updated = hosp.update_status(
+                    doc_id, serving["token"], "Completed",
+                    changed_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+                print(f"  {updated['token']} completed — "
+                      f"{updated['doctor_name']} is free for the "
+                      "next token.")
+        except (ValueError, PermissionError) as exc:
+            print(f"  {exc}")
+            continue
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -6266,6 +6527,7 @@ MENU = [
     ("30", "Staff Management", "view_staff"),  # Step 16: non-doctor staff
     ("31", "Medical Records", "view_medical_records"),  # Step 17: patient history + clinical entries
     ("32", "Wards", "view_wards"),  # Step 18: wards with their beds
+    ("33", "OPD Display", "view_opd_display"),  # Step 19: live queue + call next/again/complete
 ]
 
 
@@ -6368,6 +6630,8 @@ def main():
             medical_records_menu(hosp, role, user)
         elif choice == "32":
             wards_menu(hosp, role, user)
+        elif choice == "33":
+            opd_display_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

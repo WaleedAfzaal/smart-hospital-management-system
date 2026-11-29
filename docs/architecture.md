@@ -931,6 +931,61 @@ doctor also joins the shift rotation.
 - Tests: `tests/test_wards.py` (core + API — see the Step 18 count
   in `ideas.md`).
 
+## OPD Display Screen — Step 19 (`hospital.py` + `auth.py` + `server.py` + `web/display.html` + `web/app.js`)
+
+- **Core (`hospital.py`):** `display_queue(date, doctor_id)` builds
+  the live queue per doctor from today's appointments — the
+  `In Progress` appointment is `now_serving` (at most one; if
+  somehow two are In Progress the first in call order is shown),
+  `next` is the next up to 5 waiting appointments (status Pending,
+  Confirmed or Checked In) and `waiting_count` the total waiting.
+  Call order is Emergency first, then earliest time (no fixed time
+  goes last), then token order. `display_queue_public()` shrinks
+  that to the TV payload: token + patient FIRST name only (the
+  doctor id rides along so the dashboard's control buttons know
+  which queue to call — it is not patient data). `call_next`
+  refuses while the doctor is already serving a token (complete
+  it first) or when nobody is waiting, and otherwise moves the
+  next waiting appointment to In Progress through
+  `update_status` (history + notification + save, like every
+  other status change). `call_again` returns the appointment
+  being served and changes nothing (no history row). Roles: a
+  Doctor may only call their own queue (a Doctor with no linked
+  doctor may use any queue) — Admin and Receptionist any queue.
+  Appointments booked before Step 4 have no scheduled date and
+  never appear in a dated view, the same rule as the Schedule
+  view.
+- **API (`server.py`):** `GET /api/display/queue` is the ONLY
+  public endpoint — it is answered in `do_GET` before the login
+  gate, read-only, and carries nothing private. `POST
+  /api/display/call-next`, `/call-again` and `/complete` need a
+  login (`call_display_token`: Admin + Doctor + Receptionist, the
+  fine rule in `Hospital`); complete takes an APT ID or a doctor
+  ID + token and uses `update_status` (Completed).
+- **TV screen (`web/display.html`):** a standalone page — inline
+  CSS + JS, no login, no dashboard code, no dependencies. Dark
+  high-contrast, hospital name on top, one panel per doctor (Now
+  Serving token huge + first name, Next tokens below), a clock, a
+  "No patients waiting" state, and an error box when the server
+  cannot be reached. It polls `/api/display/queue` every 5
+  seconds; the sound toggle (OFF by default) speaks a new token
+  in Roman Urdu words through `speechSynthesis` ("Token E-3, Dr.
+  Tariq ke paas jayen") — no audio files. Served as a static file
+  from `web/`, like `index.html`.
+- **Dashboard (`web/app.js`):** sidebar **OPD Display** (new `tv`
+  icon, `opd-display` op + permission, control view
+  `renderOpdDisplay` with the same live queue and Call Next /
+  Call Again / Complete buttons — a Doctor only gets buttons for
+  their own queue — plus an "Open TV Screen" button that opens
+  `/display.html` in a new tab; the view refreshes itself every 5
+  seconds while open and the timer stops itself when you leave.
+- **CLI:** menu 33 OPD Display (`opd_display_menu`): live queue
+  per doctor (first names only, like the TV), Call Next, Call
+  Again, complete the token being served. Admin and Receptionist
+  for any doctor; a Doctor only their own queue.
+- Tests: `tests/test_opd_display.py` (core + API — see the Step 19
+  count in `ideas.md`).
+
 ## Server (`server.py`)
 
 - Python stdlib only: `ThreadingHTTPServer` + `SimpleHTTPRequestHandler`.
