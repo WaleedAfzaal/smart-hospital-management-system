@@ -247,6 +247,25 @@ class OPDIPDStore:
         )
         self._conn.commit()
 
+    def set_admission_ward(self, admission_id, ward):
+        """Rewrite one admission's ward label — used by the Step 18
+        migration, which normalises an old free-text label ('Male')
+        to its bed's ward name ('Male Ward') when they match.
+        Returns the updated admission, or None when there is no
+        such admission."""
+        with self._lock:
+            adm = self.admissions.get(admission_id)
+            if adm is None:
+                return None
+            adm["ward"] = ward
+            if self._conn is not None:
+                self._conn.execute(
+                    "UPDATE ipd_admissions SET ward = ? WHERE id = ?",
+                    (ward, admission_id),
+                )
+                self._conn.commit()
+        return self.get_admission(admission_id)
+
     # ------------------------------------------------------------ OPD visits
     def register_visit(self, patient_id, patient_name, doctor_id,
                        doctor_name, reason, apt_id=None, date=None,

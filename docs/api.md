@@ -127,6 +127,15 @@ Each queue item in `GET /api/doctors` and `/api/state` now also carries `booked_
 | POST | `/api/patients/<id>/medical-records` | `{doctor_id, record_type?, title, details, date?, apt_id?, opd_visit_id?}` | Step 17: add a clinical record entry — Admin + Doctor only (a Doctor only for their own patients, under their own doctor; a Receptionist gets a 403). Title and details are both required; type must be Consultation / Diagnosis / Lab Review / Prescription Note / Follow-up / Procedure / Other (blank means Consultation); date is YYYY-MM-DD (blank means today); the appointment / OPD visit link must belong to the same patient. Unknown patient/doctor/appointment/visit gets a 404; a bad value gets a 400 |
 | POST | `/api/medical-records/<id>` | `{record_type?, title?, details?, date?, apt_id?, opd_visit_id?}` | Step 17: edit a clinical record entry — Admin + Doctor (a Doctor only their own doctor's entries; a Receptionist gets a 403). Only the fields you send change; the ID, patient and doctor never change. A bad value gets a 400; unknown id gets a 404; nothing to change gets a 400 |
 | DELETE | `/api/medical-records/<id>` | — | Step 17: delete a clinical record entry — Admin only (403 otherwise). Only that entry goes away; the patient, appointments, lab orders, prescriptions and everything else are never touched. Unknown id gets a 404 |
+| GET | `/api/wards` | — | Step 18: all wards with their beds (bed number, status Free / Occupied + patient name when occupied), bed count, occupied / free counts and occupancy %. Also carries `total_beds` for the whole hospital. Every role may read it |
+| GET | `/api/wards/<id>` | — | Step 18: one ward with its beds. Unknown ward gets a 404 |
+| POST | `/api/wards` | `{name, notes?}` | Step 18: add a ward — Admin only (403 otherwise). Empty name or a duplicate name (case-insensitive, ignoring a trailing " Ward") gets a 400. A new ward starts with no beds |
+| POST | `/api/wards/<id>` | `{name?, notes?}` | Step 18: edit a ward — Admin only (403 otherwise). Only the fields you send change; the ID never changes. A duplicate name gets a 400; unknown ward gets a 404; nothing to change gets a 400 |
+| DELETE | `/api/wards/<id>` | — | Step 18: delete a ward — Admin only (403 otherwise). Refused with a 400 while any bed in it is occupied (the message names the patient) or while it still has any beds at all — move the beds out first. Unknown ward gets a 404 |
+| POST | `/api/wards/<id>/beds` | — | Step 18: add a bed to the ward — Admin only (403 otherwise). The new bed gets the next free bed number in the hospital (the smallest unused positive number, so a removed bed's number is reused). Unknown ward gets a 404 |
+| POST | `/api/wards/<id>/beds/<bed_no>/move` | `{to_ward_id}` | Step 18: move a FREE bed to another ward — Admin only (403 otherwise). An occupied bed is refused with a 400 naming the patient in it. Unknown ward / bed / target ward gets a 404 |
+| DELETE | `/api/wards/<id>/beds/<bed_no>` | — | Step 18: remove a FREE bed from the ward — Admin only (403 otherwise). An occupied bed is refused with a 400 naming the patient in it. Unknown ward / bed gets a 404 |
+| POST | `/api/ipd/admissions` | `{patient_id, doctor_id, bed_no, ward_id?}` | Step 18: admitting now takes an optional `ward_id` — the bed must belong to that ward (400 otherwise, naming the ward the bed is in) and the admission's ward label becomes the ward's canonical name. The admit form picks a ward first, then only that ward's free beds. `GET /api/ipd/beds` now groups beds by ward with per-ward totals (total / occupied / free / occupancy %) |
 
 Step 11 booking rules (server-side, in `Hospital.book_appointment` and the
 booking API — never client-only): a booking is refused with a 400 naming
@@ -144,9 +153,9 @@ only checked for holiday/leave/working day.
 
 | Method | Path | Body | Description |
 | ------ | ---- | ---- | ----------- |
-| GET | `/api/beds` | — | 10 beds with status Free / Occupied + patient id |
-| POST | `/api/beds/assign` | `{bed, patient_id}` | Assign a free bed to a patient |
-| POST | `/api/beds/free` | `{bed}` | Free an occupied bed |
+| GET | `/api/beds` | — | Every bed with status Free / Occupied + patient id (Step 18: beds now belong to wards — each bed also carries its `ward`) |
+| POST | `/api/beds/assign` | `{bed, patient_id}` | Assign a free bed to a patient (Step 18: an unknown bed number is refused with a 400) |
+| POST | `/api/beds/free` | `{bed}` | Free an occupied bed (Step 18: an unknown bed number is refused with a 400) |
 
 ## Undo (op 8)
 

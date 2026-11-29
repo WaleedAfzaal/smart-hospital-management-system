@@ -374,12 +374,17 @@ class Database:
                     "queue": queue,
                 }
 
-            # ---- beds (10 slots, 0 = free)
+            # ---- beds (0 = free). Step 18: beds are no longer
+            # always 1-10 — a ward can gain beds — so the list
+            # grows to fit the highest saved bed number instead of
+            # dropping beds past NUM_BEDS.
             hospital.beds = [0] * hospital.NUM_BEDS
             for bed_no, pid in conn.execute(
                 "SELECT bed_no, patient_id FROM beds"
             ):
-                if 1 <= bed_no <= hospital.NUM_BEDS:
+                if bed_no >= 1:
+                    while len(hospital.beds) < bed_no:
+                        hospital.beds.append(0)
                     hospital.beds[bed_no - 1] = pid
 
             # ---- pharmacy queue (FIFO order)

@@ -151,6 +151,7 @@ from pdf_export import report_pdf
 from staff import STAFF_ROLES, STAFF_SHIFTS, STAFF_STATUSES, StaffStore
 from medical_records import RECORD_TYPES, MedicalRecordStore
 from status_history import StatusHistory
+from wards import DEFAULT_WARDS, WardStore
 
 # Step 6: appointment statuses. "Pending" is the default for a new
 # booking; old rows (booked before Step 6) load as Pending too.
@@ -588,8 +589,46 @@ class Hospital:
         # them. The history timeline itself is NOT stored anywhere —
         # patient_history() builds it by aggregating the real data.
         self.records = MedicalRecordStore(db_path)
+        # Step 18: wards + which bed belongs to which ward live in
+        # their own store (same file when a db is given, pure
+        # in-memory otherwise — see wards.py). Database.save()
+        # never touches them. On a fresh install — or a database
+        # made before this step — the store seeds the five default
+        # wards with beds 1-10; when it seeded, any old admission's
+        # ward label is normalised to its bed's ward name when they
+        # match ('Male' on a bed in Male Ward becomes 'Male Ward').
+        self.wards = WardStore(db_path)
+        if self.wards.seeded:
+            self._migrate_admission_wards()
         if self.db is not None:
             self.db.load(self)
+
+    def _migrate_admission_wards(self):
+        """One-time Step 18 migration for databases made before
+        wards existed: an old admission carried only a free-text
+        ward label, so when the label names the same ward its bed
+        now belongs to, rewrite it to the ward's canonical name.
+        Labels that do not match any ward are left exactly as they
+        are — the admission keeps working either way."""
+        for adm in self.opd_ipd.list_admissions():
+            bed_ward = self.wards.ward_of_bed(adm["bed_no"])
+            if bed_ward is None:
+                continue
+            canonical = self.wards.canonical_ward_name(adm["ward"])
+            if canonical is not None and canonical == bed_ward["name"] \
+                    and adm["ward"] != canonical:
+                self.opd_ipd.set_admission_ward(adm["id"], canonical)
+
+    def total_beds(self):
+        """How many beds the hospital has right now (wards own the
+        bed list — beds added or removed change this; NUM_BEDS is
+        only the fresh-install count)."""
+        return self.wards.total_beds()
+
+    def free_beds(self):
+        """Bed numbers that exist and are free right now."""
+        return [b for b in self.wards.bed_numbers()
+                if 0 <= b - 1 < len(self.beds) and self.beds[b - 1] == 0]
 
     def save(self):
         """Write the current state to the database file (no-op in memory)."""
@@ -1377,24 +1416,38 @@ class Hospital:
         self.opd_ipd.set_visit_bill(visit_id, bill["id"])
         return bill
 
+    def _ensure_bed_slot(self, bed_no):
+        """Grow the occupancy list so bed ``bed_no`` has a slot
+        (beds added after the hospital started need one; removed
+        beds keep their slot as a dead 0, never counted)."""
+        while len(self.beds) < bed_no:
+            self.beds.append(0)
+
     def admit_patient(self, pid, doctor_id, bed_no, ward="General",
                       reason="", admitted_by="system", role="Admin",
-                      user_doctor_id=None):
+                      user_doctor_id=None, ward_id=None):
         """Admit a patient to a bed (IPD).
 
-        The bed must be free — an occupied bed is refused with a
-        plain message naming the patient in it — and the patient
-        must not already be admitted. The admission occupies the
-        bed at once (the same ``self.beds`` the bed menu and the
-        discharge flow use, so it survives a restart through the
-        database). ``ward`` is a simple label (blank means
-        General).
+        The bed must exist and be free — an occupied bed is
+        refused with a plain message naming the patient in it —
+        and the patient must not already be admitted. The
+        admission occupies the bed at once (the same ``self.beds``
+        the bed menu and the discharge flow use, so it survives a
+        restart through the database).
+
+        Step 18: admissions are ward-first — pass ``ward_id`` and
+        the bed must belong to that ward (otherwise ValueError
+        naming the ward the bed is actually in), and the
+        admission's ward label becomes that ward's name. Without
+        ``ward_id`` the ``ward`` label is kept exactly as passed
+        (blank means General), as before — old callers and old
+        data keep working.
 
         Roles: admitting is bed management — Admin and Receptionist
         only; a Doctor may not admit (PermissionError). Raises
-        ValueError for an unknown patient / doctor, a bed number
-        outside 1–10, an occupied bed or a patient already
-        admitted. Returns the stored admission.
+        ValueError for an unknown patient / doctor, a bed that does
+        not exist, an occupied bed or a patient already admitted.
+        Returns the stored admission.
         """
         pat = self.patients_map.get(pid)
         if pat is None:
@@ -1410,10 +1463,25 @@ class Hospital:
             bed_no = int(bed_no)
         except (TypeError, ValueError):
             raise ValueError("Bed number must be a whole number.")
-        if not 1 <= bed_no <= self.NUM_BEDS:
-            raise ValueError(
-                f"Bed number must be between 1 and {self.NUM_BEDS}.")
-        occupant = self.beds[bed_no - 1]
+        if self.wards.ward_id_of_bed(bed_no) is None:
+            raise ValueError(f"Bed {bed_no} does not exist.")
+        if ward_id is not None:
+            try:
+                ward_id = int(ward_id)
+            except (TypeError, ValueError):
+                raise ValueError("Ward ID must be a number.")
+            target = self.wards.get_ward(ward_id)
+            if target is None:
+                raise ValueError("Ward not found.")
+            if self.wards.ward_id_of_bed(bed_no) != ward_id:
+                actual = self.wards.ward_of_bed(bed_no)
+                raise ValueError(
+                    f"Bed {bed_no} is in "
+                    f"{actual['name'] if actual else 'no ward'},"
+                    f" not {target['name']}.")
+            ward = target["name"]
+        occupant = self.beds[bed_no - 1] \
+            if bed_no - 1 < len(self.beds) else 0
         if occupant != 0:
             other = self.patients_map.get(occupant)
             name = other["name"] if other else f"patient #{occupant}"
@@ -1422,6 +1490,7 @@ class Hospital:
         if self.opd_ipd.active_admission_for_patient(pid) is not None:
             raise ValueError(
                 f"{pat['name']} is already admitted.")
+        self._ensure_bed_slot(bed_no)
         self.beds[bed_no - 1] = pid
         try:
             adm = self.opd_ipd.admit(
@@ -1463,24 +1532,60 @@ class Hospital:
         return list(reversed(rows))
 
     def bed_occupancy(self):
-        """Every bed: number, who occupies it (patient id + name or
-        None), the ward label and admission id when the occupant
-        is here through an IPD admission, and whether it is free.
+        """Every bed that exists right now: number, who occupies it
+        (patient id + name or None), the ward label and admission id
+        when the occupant is here through an IPD admission, and
+        whether it is free — plus the bed's ward (``ward_id`` /
+        ``ward_name``), which is what the wards grouping uses.
         Beds assigned through the bed menu (without an admission)
-        show their occupant with ward "—" and no admission."""
+        show their occupant with ward "—" and no admission, but
+        their ``ward_name`` is still the bed's real ward. Removed
+        beds are not listed at all.
+        """
         out = []
-        for i, pid in enumerate(self.beds, 1):
+        for bed_no in self.wards.bed_numbers():
+            pid = self.beds[bed_no - 1] \
+                if 0 <= bed_no - 1 < len(self.beds) else 0
             adm = None
             if pid != 0:
                 adm = self.opd_ipd.active_admission_for_patient(pid)
             pat = self.patients_map.get(pid) if pid != 0 else None
+            bed_ward = self.wards.ward_of_bed(bed_no)
             out.append({
-                "bed_no": i,
+                "bed_no": bed_no,
                 "patient_id": pid if pid != 0 else None,
                 "patient_name": pat["name"] if pat else None,
                 "ward": adm["ward"] if adm else "—",
+                "ward_id": bed_ward["id"] if bed_ward else None,
+                "ward_name": bed_ward["name"] if bed_ward else "—",
                 "admission_id": adm["id"] if adm else None,
                 "free": pid == 0,
+            })
+        return out
+
+    def wards_with_occupancy(self):
+        """Every ward with its beds (bed number + occupant + free)
+        and its occupancy figures — the shape the Wards view and
+        GET /api/ipd/beds group by."""
+        occupancy = {b["bed_no"]: b for b in self.bed_occupancy()}
+        out = []
+        for ward in self.wards.list_wards():
+            beds = [occupancy[n] for n in ward["beds"]
+                    if n in occupancy]
+            occupied = sum(1 for b in beds if not b["free"])
+            total = len(beds)
+            out.append({
+                "id": ward["id"],
+                "name": ward["name"],
+                "notes": ward["notes"],
+                "created_by": ward["created_by"],
+                "created_at": ward["created_at"],
+                "beds": beds,
+                "bed_count": total,
+                "occupied": occupied,
+                "free": total - occupied,
+                "occupancy_pct": round(100 * occupied / total, 1)
+                if total else 0,
             })
         return out
 
@@ -1519,7 +1624,8 @@ class Hospital:
                 completed += 1
             elif visit["status"] == "Cancelled":
                 cancelled += 1
-        occupied = sum(1 for b in self.beds if b != 0)
+        total = self.total_beds()
+        occupied = sum(1 for b in self.bed_occupancy() if not b["free"])
         return {
             "opd_waiting": waiting,
             "opd_in_consultation": in_consult,
@@ -1529,9 +1635,16 @@ class Hospital:
             "admissions_current": len(
                 self.opd_ipd.list_admissions(status="Admitted")),
             "beds_occupied": occupied,
-            "beds_total": self.NUM_BEDS,
-            "bed_occupancy_pct": round(
-                100 * occupied / self.NUM_BEDS, 1) if self.NUM_BEDS else 0,
+            "beds_total": total,
+            "bed_occupancy_pct": round(100 * occupied / total, 1)
+            if total else 0,
+            # Step 18: the same occupancy broken down per ward.
+            "wards": [{
+                "id": w["id"], "name": w["name"],
+                "total": w["bed_count"], "occupied": w["occupied"],
+                "free": w["free"],
+                "occupancy_pct": w["occupancy_pct"],
+            } for w in self.wards_with_occupancy()],
         }
 
     # ------------------------------------------------ Step 16: Staff
@@ -1898,6 +2011,116 @@ class Hospital:
             summary[it["kind"]] += 1
         summary["total"] = len(items)
         return summary
+
+    # ------------------------------------------------ Step 18: Wards
+    def add_ward(self, name, notes="", created_by="system",
+                 user_role="Admin"):
+        """Add a ward (Admin only — PermissionError otherwise).
+        The name is required and must be unique. A new ward starts
+        with no beds; Admin adds beds to it afterwards. Returns the
+        stored ward (with its beds list)."""
+        if user_role != "Admin":
+            raise PermissionError("Only Admin can manage wards.")
+        return self.wards.add_ward(name, notes=notes,
+                                   created_by=created_by)
+
+    def get_ward(self, ward_id):
+        """One ward (with its beds list), or None."""
+        return self.wards.get_ward(ward_id)
+
+    def list_wards(self):
+        """Every ward with its beds and occupancy figures."""
+        return self.wards_with_occupancy()
+
+    def update_ward(self, ward_id, user_role="Admin", **fields):
+        """Edit a ward's name / notes (Admin only). Only the given
+        fields change, the ID never changes. Returns the updated
+        ward (with its beds list)."""
+        if user_role != "Admin":
+            raise PermissionError("Only Admin can manage wards.")
+        return self.wards.update_ward(ward_id, **fields)
+
+    def delete_ward(self, ward_id, user_role="Admin"):
+        """Delete a ward (Admin only). Only a ward with NO beds at
+        all can be deleted — one with beds (occupied or free) is
+        refused with a plain message naming the blocker, and one
+        with an active admission is refused too. Admin moves the
+        beds to another ward (or removes them) first. Returns the
+        deleted ward, or None when there is no such ward."""
+        if user_role != "Admin":
+            raise PermissionError("Only Admin can manage wards.")
+        ward = self.wards.get_ward(ward_id)
+        if ward is None:
+            return None
+        occupied = [b for b in self.bed_occupancy()
+                    if b["ward_id"] == ward_id and not b["free"]]
+        if occupied:
+            names = ", ".join(
+                f"Bed {b['bed_no']} ({b['patient_name']})"
+                for b in occupied)
+            raise ValueError(
+                f"Ward '{ward['name']}' still has patients in it —"
+                f" {names}. Discharge them first.")
+        return self.wards.delete_ward(ward_id)
+
+    def add_bed_to_ward(self, ward_id, user_role="Admin"):
+        """Add a bed to a ward (Admin only). The bed gets the next
+        free bed number hospital-wide. Returns the new bed number."""
+        if user_role != "Admin":
+            raise PermissionError("Only Admin can manage wards.")
+        if self.wards.get_ward(ward_id) is None:
+            raise ValueError("Ward not found.")
+        bed_no = self.wards.add_bed(ward_id)
+        self._ensure_bed_slot(bed_no)
+        self._persist()
+        return bed_no
+
+    def move_bed(self, bed_no, to_ward_id, user_role="Admin"):
+        """Move a FREE bed to another ward (Admin only). An
+        occupied bed can never be moved — ValueError naming the
+        patient in it. Returns the bed's new ward."""
+        if user_role != "Admin":
+            raise PermissionError("Only Admin can manage wards.")
+        try:
+            bed_no = int(bed_no)
+        except (TypeError, ValueError):
+            raise ValueError("Bed number must be a whole number.")
+        if self.wards.ward_id_of_bed(bed_no) is None:
+            raise ValueError(f"Bed {bed_no} does not exist.")
+        if self.wards.get_ward(to_ward_id) is None:
+            raise ValueError("Ward not found.")
+        pid = self.beds[bed_no - 1] \
+            if 0 <= bed_no - 1 < len(self.beds) else 0
+        if pid != 0:
+            pat = self.patients_map.get(pid)
+            name = pat["name"] if pat else f"patient #{pid}"
+            raise ValueError(
+                f"Bed {bed_no} is occupied by {name} — an occupied"
+                " bed cannot be moved.")
+        return self.wards.move_bed(bed_no, to_ward_id)
+
+    def remove_bed(self, bed_no, user_role="Admin"):
+        """Remove a FREE bed from its ward (Admin only). An
+        occupied bed can never be removed — ValueError naming the
+        patient in it. Returns the removed bed number, or None
+        when there is no such bed."""
+        if user_role != "Admin":
+            raise PermissionError("Only Admin can manage wards.")
+        try:
+            bed_no = int(bed_no)
+        except (TypeError, ValueError):
+            raise ValueError("Bed number must be a whole number.")
+        if self.wards.ward_id_of_bed(bed_no) is None:
+            return None
+        pid = self.beds[bed_no - 1] \
+            if 0 <= bed_no - 1 < len(self.beds) else 0
+        if pid != 0:
+            pat = self.patients_map.get(pid)
+            name = pat["name"] if pat else f"patient #{pid}"
+            raise ValueError(
+                f"Bed {bed_no} is occupied by {name} — an occupied"
+                " bed cannot be removed.")
+        return self.wards.remove_bed(bed_no)
 
     def add_note(self, pid, note_text):
         p = self.patients_map.get(pid)
@@ -2826,6 +3049,11 @@ class Hospital:
                          f"{opd_ipd.get('beds_occupied', 0)}"
                          f" / {opd_ipd.get('beds_total', 0)}"
                          f" ({opd_ipd.get('bed_occupancy_pct', 0)}%)"])
+        # Step 18: the same occupancy broken down per ward.
+        for w in (opd_ipd.get("wards") or []):
+            writer.writerow([f"Ward — {w['name']} beds occupied",
+                             f"{w['occupied']} / {w['total']}"
+                             f" ({w['occupancy_pct']}%)"])
         writer.writerow([])
         writer.writerow(["Staff"])
         staff = report.get("staff") or {}
@@ -3241,19 +3469,35 @@ class Hospital:
         return out.getvalue()
 
     def beds_menu(self):
-        for i, bed in enumerate(self.beds, 1):
-            print(f"  Bed {i}: {'Free' if bed == 0 else f'Patient {bed}'}")
+        for b in self.bed_occupancy():
+            print(f"  Bed {b['bed_no']} ({b['ward_name']}): "
+                  f"{'Free' if b['free'] else f'Patient {b['patient_id']}'}")
         opt = input("  1. Assign  2. Free  3. Back: ").strip()
         if opt == "1":
-            idx, pid = int(input(f"  Bed (1-{self.NUM_BEDS}): ")) - 1, int(input("  Patient ID: "))
-            if 0 <= idx < self.NUM_BEDS and self.beds[idx] == 0 and pid in self.patients_map:
+            try:
+                idx, pid = int(input("  Bed: ")) - 1, int(input("  Patient ID: "))
+            except ValueError:
+                print("  Bed and Patient ID must be numbers.")
+                return
+            if self.wards.ward_id_of_bed(idx + 1) is None:
+                print(f"  Bed {idx + 1} does not exist.")
+                return
+            if 0 <= idx < len(self.beds) and self.beds[idx] == 0 \
+                    and pid in self.patients_map:
                 self.beds[idx] = pid
                 self.undo_stack.push(("BED", idx, 0))
                 self._persist()
                 print("  Bed assigned.")
         elif opt == "2":
-            idx = int(input(f"  Bed (1-{self.NUM_BEDS}): ")) - 1
-            if 0 <= idx < self.NUM_BEDS and self.beds[idx] != 0:
+            try:
+                idx = int(input("  Bed: ")) - 1
+            except ValueError:
+                print("  Bed must be a number.")
+                return
+            if self.wards.ward_id_of_bed(idx + 1) is None:
+                print(f"  Bed {idx + 1} does not exist.")
+                return
+            if 0 <= idx < len(self.beds) and self.beds[idx] != 0:
                 old_pid, self.beds[idx] = self.beds[idx], 0
                 self.undo_stack.push(("BED", idx, old_pid))
                 self._persist()
@@ -3300,9 +3544,10 @@ class Hospital:
             self._persist()
 
     def dashboard(self):
-        free_beds = sum(1 for b in self.beds if b == 0)
+        total = self.total_beds()
+        free_beds = len(self.free_beds())
         waiting = sum(len(doc["queue"].heap) for doc in self.doctors_map.values())
-        print(f"  Patients: {len(self.patients_map)} | Doctors: {len(self.doctors_map)} | Waiting: {waiting} | Free Beds: {free_beds}/{self.NUM_BEDS}")
+        print(f"  Patients: {len(self.patients_map)} | Doctors: {len(self.doctors_map)} | Waiting: {waiting} | Free Beds: {free_beds}/{total}")
 
     # ------------------------------------------------ Step 3: billing
     def create_bill(self, patient_id, doctor_id, token):
@@ -3355,7 +3600,8 @@ class Hospital:
                 "waiting": len(doc["queue"].heap),
             })
         money = self.billing.summary_for_date(date)
-        occupied = sum(1 for b in self.beds if b != 0)
+        occupied = sum(1 for b in self.bed_occupancy() if not b["free"])
+        total = self.total_beds()
         return {
             "date": date,
             "patients_today": patients_today,
@@ -3368,8 +3614,8 @@ class Hospital:
             "unpaid_total": self.billing.unpaid_total(),
             "unpaid_count": len(self.billing.list_bills(status="Unpaid")),
             "beds_occupied": occupied,
-            "beds_total": self.NUM_BEDS,
-            "beds_free": self.NUM_BEDS - occupied,
+            "beds_total": total,
+            "beds_free": total - occupied,
             "per_doctor": per_doctor,
         }
 
@@ -3518,8 +3764,8 @@ class Hospital:
             "total_patients": len(self.patients_map),
             "total_doctors": len(self.doctors_map),
             "todays_appointments": len(todays),
-            "available_beds": sum(1 for b in self.beds if b == 0),
-            "total_beds": self.NUM_BEDS,
+            "available_beds": len(self.free_beds()),
+            "total_beds": self.total_beds(),
             "total_revenue": total_revenue,
             "pending_bills": len(pending_bills),
             "pending_bills_total": sum(b["total"]
@@ -5314,24 +5560,42 @@ def opd_ipd_menu(hosp, role, user):
                 print("  Patient not found.")
                 continue
             doctor_id = input("  Doctor ID: ").strip().upper()
-            beds = hosp.bed_occupancy()
-            free = [b["bed_no"] for b in beds if b["free"]]
-            print("  Free beds: " + (", ".join(map(str, free))
-                                     if free else "none"))
+            # Step 18: ward first, then a free bed in that ward.
+            wards = hosp.list_wards()
+            for w in wards:
+                print(f"  Ward #{w['id']} {w['name']} — free beds: "
+                      + (", ".join(str(b["bed_no"])
+                                   for b in w["beds"] if b["free"])
+                         or "none"))
+            try:
+                wid = int(input("  Ward ID: "))
+            except ValueError:
+                print("  Ward ID must be a number.")
+                continue
+            ward = hosp.get_ward(wid)
+            if ward is None:
+                print("  Ward not found.")
+                continue
+            free = [b["bed_no"] for b in hosp.bed_occupancy()
+                    if b["free"] and b["ward_id"] == wid]
+            print("  Free beds in " + ward["name"] + ": "
+                  + (", ".join(map(str, free)) if free else "none"))
+            if not free:
+                print("  No free beds in that ward — pick another"
+                      " ward, or free a bed first.")
+                continue
             try:
                 bed_no = int(input("  Bed number: "))
             except ValueError:
                 print("  Bed number must be a whole number.")
                 continue
-            ward = input(
-                "  Ward (General / Male / Female / Children / ICU): "
-                "").strip() or "General"
             reason = input("  Reason / diagnosis: ").strip()
             try:
                 adm = hosp.admit_patient(
-                    pid, doctor_id, bed_no, ward=ward, reason=reason,
+                    pid, doctor_id, bed_no, reason=reason,
                     admitted_by=user["username"], role=role,
-                    user_doctor_id=user.get("doctor_id"))
+                    user_doctor_id=user.get("doctor_id"),
+                    ward_id=wid)
             except (ValueError, PermissionError) as exc:
                 print(f"  {exc}")
                 continue
@@ -5339,15 +5603,17 @@ def opd_ipd_menu(hosp, role, user):
                   f" now in Bed {bed_no} ({adm['ward']}) under"
                   f" {adm['doctor_name']}.")
         elif opt == "4":
-            beds = hosp.bed_occupancy()
-            for b in beds:
-                if b["free"]:
-                    print(f"    Bed {b['bed_no']}: Free")
-                else:
-                    print(f"    Bed {b['bed_no']}: {b['patient_name']}"
-                          f" (#{b['patient_id']}) — {b['ward']}"
-                          + (f" — Admission #{b['admission_id']}"
-                             if b["admission_id"] else ""))
+            for w in hosp.list_wards():
+                print(f"  {w['name']} — {w['occupied']} / "
+                      f"{w['bed_count']} occupied:")
+                for b in w["beds"]:
+                    if b["free"]:
+                        print(f"    Bed {b['bed_no']}: Free")
+                    else:
+                        print(f"    Bed {b['bed_no']}: {b['patient_name']}"
+                              f" (#{b['patient_id']}) — {b['ward']}"
+                              + (f" — Admission #{b['admission_id']}"
+                                 if b["admission_id"] else ""))
             current = hosp.list_ipd_admissions(
                 status="Admitted", role=role,
                 user_doctor_id=user.get("doctor_id"))
@@ -5768,6 +6034,189 @@ def medical_records_menu(hosp, role, user):
                   " deleted.")
 
 
+def _print_ward(w, hosp):
+    """One ward as a plain line with its occupancy, then its beds."""
+    print(f"  #{w['id']} {w['name']} — {w['occupied']} / "
+          f"{w['bed_count']} occupied ({w['occupancy_pct']}%)"
+          + (f" — {w['notes']}" if w["notes"] else ""))
+    for b in w["beds"]:
+        if b["free"]:
+            print(f"      Bed {b['bed_no']}: Free")
+        else:
+            print(f"      Bed {b['bed_no']}: {b['patient_name']}"
+                  f" (#{b['patient_id']})"
+                  + (f" — Admission #{b['admission_id']}"
+                     if b["admission_id"] else ""))
+
+
+def wards_menu(hosp, role, user):
+    """Wards (Step 18, menu 32): list wards with occupancy, view a
+    ward's beds, add / edit / delete a ward, add a bed to a ward,
+    move a free bed to another ward, remove a free bed.
+
+    Viewing is every role; adding, editing, deleting and all bed
+    moves are Admin only. A ward can only be deleted when it has
+    no beds at all; an occupied bed can never be moved or removed.
+    Admissions still go through menu 29 (OPD / IPD) — now ward
+    first, then a free bed in that ward.
+    """
+    while True:
+        print("\n  --- Wards ---")
+        print("  1. List wards with occupancy")
+        print("  2. View one ward's beds")
+        print("  3. Add a ward (Admin only)")
+        print("  4. Edit a ward (Admin only)")
+        print("  5. Delete a ward (Admin only)")
+        print("  6. Add a bed to a ward (Admin only)")
+        print("  7. Move a bed to another ward (Admin only)")
+        print("  8. Remove a bed from a ward (Admin only)")
+        print("  9. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "9":
+            return
+        if opt not in ("1", "2", "3", "4", "5", "6", "7", "8"):
+            print("  Pick 1-9.")
+            continue
+        if opt == "1":
+            wards = hosp.list_wards()
+            print(f"  {hosp.total_beds()} beds in {len(wards)} wards:")
+            for w in wards:
+                _print_ward(w, hosp)
+        elif opt == "2":
+            try:
+                wid = int(input("  Ward ID: "))
+            except ValueError:
+                print("  Ward ID must be a number.")
+                continue
+            wards = [w for w in hosp.list_wards() if w["id"] == wid]
+            if not wards:
+                print("  Ward not found.")
+                continue
+            _print_ward(wards[0], hosp)
+        elif opt == "3":
+            if role != "Admin":
+                print("  Only Admin can manage wards.")
+                continue
+            name = input("  Ward name: ").strip()
+            notes = input("  Notes (optional): ").strip()
+            try:
+                ward = hosp.add_ward(
+                    name, notes=notes, created_by=user["username"],
+                    user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Ward #{ward['id']} '{ward['name']}' added —"
+                  " it has no beds yet, add some with option 6.")
+        elif opt == "4":
+            if role != "Admin":
+                print("  Only Admin can manage wards.")
+                continue
+            try:
+                wid = int(input("  Ward ID: "))
+            except ValueError:
+                print("  Ward ID must be a number.")
+                continue
+            ward = hosp.get_ward(wid)
+            if ward is None:
+                print("  Ward not found.")
+                continue
+            print(f"  #{ward['id']} {ward['name']}"
+                  + (f" — {ward['notes']}" if ward["notes"] else ""))
+            name = input("  New name (blank keeps it): ").strip()
+            notes = input("  New notes (blank keeps them): ").strip()
+            fields = {}
+            if name:
+                fields["name"] = name
+            if notes:
+                fields["notes"] = notes
+            if not fields:
+                print("  Nothing to change.")
+                continue
+            try:
+                updated = hosp.update_ward(wid, user_role=role,
+                                           **fields)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Ward #{wid} is now '{updated['name']}'.")
+        elif opt == "5":
+            if role != "Admin":
+                print("  Only Admin can manage wards.")
+                continue
+            try:
+                wid = int(input("  Ward ID: "))
+            except ValueError:
+                print("  Ward ID must be a number.")
+                continue
+            ward = hosp.get_ward(wid)
+            if ward is None:
+                print("  Ward not found.")
+                continue
+            print(f"  #{ward['id']} {ward['name']} — "
+                  f"{ward['bed_count']} bed(s)")
+            confirm = input("  Type YES to delete this ward: "
+                            "").strip()
+            if confirm != "YES":
+                print("  Not deleted.")
+                continue
+            try:
+                removed = hosp.delete_ward(wid, user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Ward '{removed['name']}' deleted.")
+        elif opt == "6":
+            if role != "Admin":
+                print("  Only Admin can manage wards.")
+                continue
+            try:
+                wid = int(input("  Ward ID: "))
+            except ValueError:
+                print("  Ward ID must be a number.")
+                continue
+            try:
+                bed_no = hosp.add_bed_to_ward(wid, user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Bed {bed_no} added to ward #{wid}.")
+        elif opt == "7":
+            if role != "Admin":
+                print("  Only Admin can manage wards.")
+                continue
+            try:
+                bed_no = int(input("  Bed number to move: "))
+                wid = int(input("  Move to ward ID: "))
+            except ValueError:
+                print("  Bed number and ward ID must be numbers.")
+                continue
+            try:
+                new_ward = hosp.move_bed(bed_no, wid, user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Bed {bed_no} is now in {new_ward['name']}.")
+        elif opt == "8":
+            if role != "Admin":
+                print("  Only Admin can manage wards.")
+                continue
+            try:
+                bed_no = int(input("  Bed number to remove: "))
+            except ValueError:
+                print("  Bed number must be a number.")
+                continue
+            try:
+                removed = hosp.remove_bed(bed_no, user_role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            if removed is None:
+                print(f"  Bed {bed_no} does not exist.")
+                continue
+            print(f"  Bed {bed_no} removed.")
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -5816,6 +6265,7 @@ MENU = [
     ("29", "OPD / IPD", "view_opd_ipd"),  # Step 15: OPD visits + admissions
     ("30", "Staff Management", "view_staff"),  # Step 16: non-doctor staff
     ("31", "Medical Records", "view_medical_records"),  # Step 17: patient history + clinical entries
+    ("32", "Wards", "view_wards"),  # Step 18: wards with their beds
 ]
 
 
@@ -5916,6 +6366,8 @@ def main():
             staff_menu(hosp, role, user)
         elif choice == "31":
             medical_records_menu(hosp, role, user)
+        elif choice == "32":
+            wards_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

@@ -220,6 +220,26 @@ patients, under their own doctor); deleting is Admin only — a
 Receptionist never adds, edits or deletes clinical records. The
 patient detail also carries a ``history_summary`` (counts per
 kind) and the patient's ``medical_records``.
+
+Step 18 (Ward System): every bed belongs to exactly one ward —
+``GET /api/wards`` lists the wards with their beds and occupancy
+figures, ``GET /api/wards/<id>`` returns one; ``POST /api/wards``
+adds a ward (a new ward starts with no beds) and ``POST
+/api/wards/<id>`` edits its name / notes, while ``DELETE
+/api/wards/<id>`` removes one — only when it has no beds at all.
+``POST /api/wards/<id>/beds`` adds a bed (it gets the next free
+bed number), ``POST /api/wards/<id>/beds/<bed_no>/move`` moves a
+free bed to another ward, and ``DELETE
+/api/wards/<id>/beds/<bed_no>`` removes a free bed — an occupied
+bed can never be moved or removed. All ward and bed writes are
+Admin only (a Doctor or Receptionist gets 403). The five default
+wards on a fresh install are General Ward (beds 1-4), Male Ward
+(5-6), Female Ward (7-8), Children Ward (9) and ICU (10). Admitting
+a patient is now ward-first: ``POST /api/ipd/admissions`` takes
+``ward_id`` and the bed must belong to that ward; ``GET
+/api/ipd/beds`` now groups the beds by ward with per-ward totals,
+and the analytics report's \"opd_ipd\" block carries the same
+per-ward breakdown (CSV and PDF exports include it too).
 """
 
 import argparse
@@ -419,17 +439,17 @@ def _dashboard() -> Dict[str, Any]:
     department split, today's list, activity feed, notification
     count — comes from Hospital.dashboard_data() and is all real
     data, never sample numbers."""
-    free_beds = sum(1 for b in hospital.beds if b == 0)
-    waiting = sum(len(doc["queue"].heap) for doc in hospital.doctors_map.values())
     # Step 3: today's money at a glance (bills dated today).
     today = datetime.date.today().isoformat()
     money = hospital.billing.summary_for_date(today)
+    waiting = sum(len(doc["queue"].heap)
+                  for doc in hospital.doctors_map.values())
     out = {
         "patients": len(hospital.patients_map),
         "doctors": len(hospital.doctors_map),
         "waiting": waiting,
-        "free_beds": free_beds,
-        "total_beds": hospital.NUM_BEDS,
+        "free_beds": len(hospital.free_beds()),
+        "total_beds": hospital.total_beds(),
         "billed_today": money["billed"],
         "collected_today": money["collected"],
         "unpaid_total": hospital.billing.unpaid_total(),
@@ -455,10 +475,15 @@ def _state_payload(doctor_id: Optional[str] = None) -> Dict[str, Any]:
     return {
         "patients": [_serialize_patient(p) for p in hospital.patients_list],
         "doctors": [_serialize_doctor(d) for d in doctors],
+        # Step 18: beds come from bed_occupancy — only beds that
+        # exist (removed beds are not listed) — with the ward each
+        # bed belongs to.
         "beds": [
-            {"bed": i + 1, "patient_id": pid if pid != 0 else None,
-             "status": "Free" if pid == 0 else "Occupied"}
-            for i, pid in enumerate(hospital.beds)
+            {"bed": b["bed_no"],
+             "patient_id": b["patient_id"],
+             "status": "Free" if b["free"] else "Occupied",
+             "ward": b["ward_name"]}
+            for b in hospital.bed_occupancy()
         ],
         "pharmacy": _queue_items(hospital.pharmacy_q),
         "shifts": _shifts(),
@@ -956,12 +981,14 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
 
             # ---- Step 15: bed occupancy — every bed with who is in
             # it (patient, ward, admission) or Free, plus the totals.
+            # Step 18: also grouped by ward, with per-ward totals.
             if path == "/api/ipd/beds":
                 beds = hospital.bed_occupancy()
                 return self._send_json({
                     "ok": True, "beds": beds,
                     "occupied": sum(1 for b in beds if not b["free"]),
                     "total": len(beds),
+                    "wards": hospital.wards_with_occupancy(),
                 })
 
             # ---- Step 16: staff list (the Staff Management view).
@@ -1019,6 +1046,35 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         {"ok": False, "error": "Staff member not found."},
                         404)
                 return self._send_json({"ok": True, "staff": member})
+
+            # ---- Step 18: wards with their beds and occupancy
+            # figures (the Wards view). Viewing is every role.
+            if path == "/api/wards":
+                return self._send_json({
+                    "ok": True,
+                    "wards": hospital.list_wards(),
+                    "total_beds": hospital.total_beds(),
+                })
+
+            # ---- Step 18: one ward with its beds and occupancy.
+            if path.startswith("/api/wards/"):
+                raw = path.removeprefix("/api/wards/").strip("/")
+                parts = raw.split("/") if raw else []
+                if len(parts) != 1:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    wid = int(parts[0])
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Ward ID must be a number."}, 400)
+                ward = hospital.list_wards()
+                found = [w for w in ward if w["id"] == wid]
+                if not found:
+                    return self._send_json(
+                        {"ok": False, "error": "Ward not found."}, 404)
+                return self._send_json({"ok": True, "ward": found[0]})
 
             # ---- Step 17: one patient's full history timeline
             # (newest first — appointments, OPD visits, IPD
@@ -2186,12 +2242,14 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     {"ok": True, "message": message, "opd_visit": visit})
 
             # ---- Step 15: admit a patient (IPD). Body: {patient_id,
-            # doctor_id, bed_no, ward?, reason?}. Admin +
-            # Receptionist only (bed management); a Doctor gets 403.
-            # The bed must be free and the patient not already
-            # admitted (Hospital.admit_patient refuses both with a
-            # plain message). Discharging an admitted patient goes
-            # through the Step 13 discharge flow (POST
+            # doctor_id, bed_no, ward?, reason?} — Step 18 adds
+            # ward_id?: when given, the bed must belong to that ward
+            # and the admission's ward label becomes the ward's name.
+            # Admin + Receptionist only (bed management); a Doctor
+            # gets 403. The bed must be free and the patient not
+            # already admitted (Hospital.admit_patient refuses both
+            # with a plain message). Discharging an admitted patient
+            # goes through the Step 13 discharge flow (POST
             # /api/patients/<id>/discharge), which closes the
             # admission and frees the bed.
             if path == "/api/ipd/admissions":
@@ -2217,13 +2275,27 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     return self._send_json(
                         {"ok": False,
                          "error": "Bed number must be a whole number."}, 400)
+                # Step 18: ward-first — when a ward_id is given the
+                # bed must belong to that ward (Hospital enforces
+                # it); without one the old ward label is kept.
+                ward_id = _parse_int(data.get("ward_id"))
+                if data.get("ward_id") not in (None, "") \
+                        and ward_id is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Ward ID must be a number."}, 400)
+                if ward_id is not None \
+                        and hospital.get_ward(ward_id) is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Ward not found."}, 404)
                 try:
                     adm = hospital.admit_patient(
                         pid, doctor_id, bed_no,
                         ward=data.get("ward", "General") or "General",
                         reason=data.get("reason", ""),
                         admitted_by=self._user["username"], role=role,
-                        user_doctor_id=self._user.get("doctor_id"))
+                        user_doctor_id=self._user.get("doctor_id"),
+                        ward_id=ward_id)
                 except PermissionError as exc:
                     return self._send_json(
                         {"ok": False, "error": str(exc)}, 403)
@@ -2384,6 +2456,135 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "message": f"Staff #{sid} updated.",
                     "staff": member,
                 })
+
+            # ---- Step 18: add a ward. Body: {name, notes?}. A new
+            # ward starts with no beds; Admin adds beds to it
+            # afterwards. Admin only.
+            if path == "/api/wards":
+                if not can(role, "manage_wards"):
+                    return self._forbidden(role)
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Ward name is required."}, 400)
+                try:
+                    ward = hospital.add_ward(
+                        name, notes=str(data.get("notes", "")).strip(),
+                        created_by=self._user["username"],
+                        user_role=role)
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Ward #{ward['id']} '{ward['name']}'"
+                               " added — it has no beds yet.",
+                    "ward": ward,
+                })
+
+            # ---- Step 18: edit a ward / add a bed / move a bed.
+            # /api/wards/<id> edits name / notes; /api/wards/<id>/beds
+            # adds a bed (it gets the next free bed number);
+            # /api/wards/<id>/beds/<bed_no>/move moves a free bed to
+            # another ward (body: {to_ward_id}). All Admin only.
+            if path.startswith("/api/wards/"):
+                if not can(role, "manage_wards"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/wards/").strip("/")
+                parts = raw.split("/") if raw else []
+                if not parts:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    wid = int(parts[0])
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Ward ID must be a number."}, 400)
+                if hospital.get_ward(wid) is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Ward not found."}, 404)
+                if len(parts) == 1:
+                    fields = {}
+                    if data.get("name") is not None:
+                        fields["name"] = data["name"]
+                    if data.get("notes") is not None:
+                        fields["notes"] = data["notes"]
+                    if not fields:
+                        return self._send_json(
+                            {"ok": False, "error": "Nothing to change."},
+                            400)
+                    try:
+                        ward = hospital.update_ward(
+                            wid, user_role=role, **fields)
+                    except PermissionError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 403)
+                    except ValueError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 400)
+                    return self._send_json({
+                        "ok": True,
+                        "message": f"Ward #{wid} updated.",
+                        "ward": ward,
+                    })
+                if len(parts) == 2 and parts[1] == "beds":
+                    try:
+                        bed_no = hospital.add_bed_to_ward(
+                            wid, user_role=role)
+                    except PermissionError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 403)
+                    except ValueError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 400)
+                    ward = hospital.get_ward(wid)
+                    return self._send_json({
+                        "ok": True,
+                        "message": f"Bed {bed_no} added to "
+                                   f"{ward['name']}.",
+                        "bed_no": bed_no,
+                        "ward": ward,
+                    })
+                if len(parts) == 4 and parts[1] == "beds" \
+                        and parts[3] == "move":
+                    try:
+                        bed_no = int(parts[2])
+                    except ValueError:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Bed number must be a number."},
+                            400)
+                    to_ward_id = _parse_int(data.get("to_ward_id"))
+                    if to_ward_id is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Ward ID must be a number."}, 400)
+                    if hospital.get_ward(to_ward_id) is None:
+                        return self._send_json(
+                            {"ok": False, "error": "Ward not found."},
+                            404)
+                    try:
+                        new_ward = hospital.move_bed(
+                            bed_no, to_ward_id, user_role=role)
+                    except PermissionError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 403)
+                    except ValueError as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 400)
+                    return self._send_json({
+                        "ok": True,
+                        "message": f"Bed {bed_no} moved to "
+                                   f"{new_ward['name']}.",
+                        "ward": new_ward,
+                    })
+                return self._send_json(
+                    {"ok": False, "error": "Unknown endpoint."}, 404)
 
             # ---- Step 17: add a clinical record entry for a
             # patient. Body: {doctor_id, record_type, title,
@@ -2985,9 +3186,12 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     return self._send_json(
                         {"ok": False, "error": "Bed and Patient ID must be numbers."}, 400)
                 idx = bed_no - 1
-                if not 0 <= idx < hospital.NUM_BEDS:
+                # Step 18: the bed must exist (beds are no longer
+                # always 1-10 — wards own the bed list).
+                if hospital.wards.ward_id_of_bed(bed_no) is None:
                     return self._send_json(
-                        {"ok": False, "error": f"Bed must be 1-{hospital.NUM_BEDS}."}, 400)
+                        {"ok": False,
+                         "error": f"Bed {bed_no} does not exist."}, 400)
                 if hospital.beds[idx] != 0:
                     return self._send_json(
                         {"ok": False, "error": "That bed is already occupied."}, 400)
@@ -3008,9 +3212,12 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     return self._send_json(
                         {"ok": False, "error": "Bed must be a number."}, 400)
                 idx = bed_no - 1
-                if not 0 <= idx < hospital.NUM_BEDS:
+                # Step 18: the bed must exist (beds are no longer
+                # always 1-10 — wards own the bed list).
+                if hospital.wards.ward_id_of_bed(bed_no) is None:
                     return self._send_json(
-                        {"ok": False, "error": f"Bed must be 1-{hospital.NUM_BEDS}."}, 400)
+                        {"ok": False,
+                         "error": f"Bed {bed_no} does not exist."}, 400)
                 if hospital.beds[idx] == 0:
                     return self._send_json(
                         {"ok": False, "error": "That bed is already free."}, 400)
@@ -3306,6 +3513,68 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "message": f"Staff #{sid} ({removed['name']})"
                                " deleted.",
                 })
+            # ---- Step 18: delete a ward / remove a bed. A ward can
+            # only be deleted when it has no beds at all (occupied
+            # beds and active admissions refuse first, with a plain
+            # message); a bed can only be removed while it is free.
+            # Admin only.
+            if path.startswith("/api/wards/"):
+                if not can(user["role"], "manage_wards"):
+                    return self._forbidden(user["role"])
+                raw = path.removeprefix("/api/wards/").strip("/")
+                parts = raw.split("/") if raw else []
+                if not parts:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    wid = int(parts[0])
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Ward ID must be a number."}, 400)
+                if hospital.get_ward(wid) is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Ward not found."}, 404)
+                if len(parts) == 1:
+                    try:
+                        removed = hospital.delete_ward(
+                            wid, user_role=user["role"])
+                    except (ValueError, PermissionError) as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 400)
+                    if removed is None:
+                        return self._send_json(
+                            {"ok": False, "error": "Ward not found."},
+                            404)
+                    return self._send_json({
+                        "ok": True,
+                        "message": f"Ward '{removed['name']}' deleted.",
+                    })
+                if len(parts) == 3 and parts[1] == "beds":
+                    try:
+                        bed_no = int(parts[2])
+                    except ValueError:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Bed number must be a number."},
+                            400)
+                    try:
+                        removed = hospital.remove_bed(
+                            bed_no, user_role=user["role"])
+                    except (ValueError, PermissionError) as exc:
+                        return self._send_json(
+                            {"ok": False, "error": str(exc)}, 400)
+                    if removed is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": f"Bed {bed_no} does not exist."},
+                            404)
+                    return self._send_json({
+                        "ok": True,
+                        "message": f"Bed {bed_no} removed.",
+                    })
+                return self._send_json(
+                    {"ok": False, "error": "Unknown endpoint."}, 404)
             # ---- Step 17: delete a clinical record entry (Admin
             # only). The dashboard asks for confirmation before
             # calling this — the server itself just deletes that one

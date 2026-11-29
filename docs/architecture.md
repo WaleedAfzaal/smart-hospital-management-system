@@ -856,6 +856,81 @@ doctor also joins the shift rotation.
 - Tests: `tests/test_medical_records.py` (core + API + history +
   persistence — see the Step 17 count in `ideas.md`).
 
+## Ward System — Step 18 (`wards.py` + `hospital.py` + `auth.py` + `server.py` + `web/`)
+
+- **Store:** `wards.py` (`WardStore`, same shape as `staff.py` —
+  one persistent sqlite connection + lock, in-memory when no db
+  path): tables `wards` (id, name, notes, created_by, created_at)
+  and `ward_beds` (bed_no PK, ward_id). A ward's capacity is the
+  count of its beds — there is no separate capacity number, so it
+  can never disagree with the real bed count. A fresh install seeds
+  five default wards that together keep the old 10 beds: General
+  Ward 1–4, Male Ward 5–6, Female Ward 7–8, Children Ward 9, ICU
+  10. The seed runs whenever the `wards` table is empty, so a
+  database made before this step gets the same defaults on first
+  load (migration), and the old beds 1–10 are assigned to those
+  wards.
+- **Names:** ward names are unique case-insensitively, ignoring a
+  trailing " Ward" ("Male" and "Male Ward" are the same name).
+  `canonical_ward_name` strips that suffix for matching.
+- **Beds:** every bed belongs to exactly one ward. A new bed gets
+  the next free number — the smallest positive number no bed uses,
+  so a removed bed's number is reused and numbers stay unique
+  across the hospital. Moving a bed changes only its ward (the
+  number never changes). An occupied bed can never be moved or
+  removed — the refusal names the patient in it. A ward can only
+  be deleted when it has no beds at all (and no patients in it);
+  a ward with beds but no patients cannot be deleted either — the
+  Admin must move its beds out first.
+- **Migration for old admissions:** `Hospital.__init__` runs
+  `_migrate_admission_wards()` after the seed — an old admission's
+  ward label is rewritten to its bed's ward name only when the
+  label matches that ward; a non-matching label is left as-is.
+  `admit_patient` accepts an optional `ward_id`: the bed must
+  belong to that ward (else a ValueError naming the ward the bed
+  is in) and the label becomes the ward's canonical name. An
+  admission's ward label is otherwise kept exactly as passed
+  (`ward="Male"` stays `"Male"`, blank defaults to `"General"`),
+  and `bed_occupancy()` keeps the admission label in its `ward`
+  field (new fields `ward_id` / `ward_name` carry the bed's real
+  ward) — the old tests pin this.
+- **Core:** `Hospital.list_wards()` / `get_ward()` return
+  `wards_with_occupancy()` — each ward with its beds as occupancy
+  dicts (bed_no, free, patient_name, admission id), bed count,
+  occupied / free counts and occupancy %. `opd_ipd_summary()`,
+  `daily_report()` and `dashboard_data()` use dynamic bed totals
+  and carry a per-ward `wards` breakdown; the CSV and PDF reports
+  add a per-ward occupancy line. `database.py` now loads beds up
+  to the highest saved bed number instead of dropping beds past
+  `NUM_BEDS`. Ward and bed writes are Admin-only
+  (`PermissionError` otherwise).
+- **CLI:** menu **32. Wards** — list wards with occupancy, view
+  one ward's beds, add / edit / delete a ward, add / move /
+  remove a bed (Admin-only with YES confirmation on delete).
+  Menu 29's admit flow is now ward-first: list wards with free
+  beds → pick a ward → free beds in that ward → admit with
+  `ward_id`; its occupancy view groups beds by ward.
+- **API:** `GET /api/wards`, `GET /api/wards/<id>`, `POST
+  /api/wards`, `POST /api/wards/<id>`, `DELETE /api/wards/<id>`,
+  `POST /api/wards/<id>/beds`, `POST
+  /api/wards/<id>/beds/<bed_no>/move`, `DELETE
+  /api/wards/<id>/beds/<bed_no>`; `POST /api/ipd/admissions`
+  accepts `ward_id`; `GET /api/ipd/beds` carries a `wards`
+  grouping with per-ward totals. Roles — Admin manages wards and
+  beds (`manage_wards`), Doctor and Receptionist view only
+  (`view_wards`); 401 without login, 403 for a disallowed role,
+  404 for an unknown ward/bed, 400 for bad values.
+- **Frontend:** the sidebar **Wards** entry is real (no "Soon"
+  badge) — per-ward cards/table with totals and occupancy %, ward
+  detail with its beds (bed number, Free/Occupied + patient name),
+  Add Ward form, Edit / Delete ward, and move-bed / add-bed /
+  remove-bed controls, all Admin-only. The OPD/IPD bed-occupancy
+  table groups by ward and its admit form is ward-first (ward
+  select → free beds in that ward, submits `ward_id`); the Beds
+  view shows the ward per bed tile with a dynamic bed range.
+- Tests: `tests/test_wards.py` (core + API — see the Step 18 count
+  in `ideas.md`).
+
 ## Server (`server.py`)
 
 - Python stdlib only: `ThreadingHTTPServer` + `SimpleHTTPRequestHandler`.

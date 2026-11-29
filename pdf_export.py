@@ -292,6 +292,10 @@ def report_pdf(report):
         _text(f"Current admissions: {opd['admissions_current']}")
         _text(f"Beds occupied: {opd['beds_occupied']} / "
               f"{opd['beds_total']} ({opd['bed_occupancy_pct']}%)")
+        # Step 18: the same occupancy broken down per ward.
+        for w in (opd.get("wards") or []):
+            _text(f"Ward {w['name']}: {w['occupied']} / {w['total']}"
+                  f" beds occupied ({w['occupancy_pct']}%)")
     # Step 16: the staff figures right now, when the report
     # carries them (older reports have no "staff").
     if report.get("staff"):

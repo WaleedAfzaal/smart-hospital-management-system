@@ -457,6 +457,38 @@ ID) or one OPD visit.
   never touched. The patient detail also carries a compact history
   summary (counts per kind).
 
+## Ward System
+
+Real wards with their own beds — no more 10 flat beds with a ward
+label typed by hand. A fresh install starts with five wards that
+together keep the old 10 beds: General Ward (beds 1–4), Male Ward
+(5–6), Female Ward (7–8), Children Ward (9) and ICU (10). A
+ward's capacity is simply the count of its beds — adding or
+removing a bed changes it, and there is no separate capacity
+number that could disagree. An Admin can add a ward, edit its
+name/notes, add a bed to it (the new bed gets the next free
+number in the hospital), move a FREE bed to another ward, or
+remove a FREE bed. An occupied bed can never be moved or removed
+— the refusal names the patient in it. A ward can only be
+deleted when it has no beds at all (and no patients in it) — a
+ward with beds but no patients cannot be deleted either; the
+Admin must move its beds out first.
+
+- **CLI:** menu **32. Wards** (list wards with occupancy, view a
+  ward's beds, add / edit / delete a ward, add / move / remove a
+  bed — Admin only). Admitting a patient (menu 29) is now
+  ward-first: pick a ward, then only that ward's free beds are
+  shown; the admission records the bed's ward.
+- **Dashboard:** the sidebar **Wards** view — per-ward cards with
+  beds total / occupied / free and occupancy %, ward detail with
+  its beds (Free/Occupied + patient name), Add Ward form and
+  Edit / Delete / move-bed / add-bed / remove-bed controls (Admin
+  only; Doctor and Receptionist view only). The OPD/IPD
+  bed-occupancy table groups beds by ward, and the Reports carry a
+  per-ward occupancy breakdown. Databases made before this step
+  are migrated on first load: the old beds 1–10 are assigned to
+  the default wards and existing admissions keep working.
+
 ## Quick Start
 
 1. Clone the repository:

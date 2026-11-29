@@ -153,6 +153,11 @@ PERMISSIONS = {
     "view_medical_records": {"Admin", "Doctor", "Receptionist"},
     "manage_medical_records": {"Admin", "Doctor"},
     "delete_medical_record": {"Admin"},
+    # Step 18 (Ward System): viewing wards and their beds is every
+    # role; adding, editing and deleting wards, and adding, moving
+    # or removing beds, is Admin only.
+    "view_wards": {"Admin", "Doctor", "Receptionist"},
+    "manage_wards": {"Admin"},
     "view_lab": {"Admin", "Doctor", "Receptionist"},
 }
 

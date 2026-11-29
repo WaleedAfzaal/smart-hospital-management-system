@@ -84,6 +84,11 @@ const OP_PERMS = {
      is Admin only. The server enforces it; the forms just hide
      those buttons. */
   "records": ["Admin", "Doctor", "Receptionist"],
+  /* Step 18 (Wards): every role may open it — adding, editing and
+     deleting wards, and adding, moving or removing beds, is Admin
+     only. The server enforces it; the forms just hide those
+     buttons. */
+  "wards": ["Admin", "Doctor", "Receptionist"],
 };
 
 function canUse(op) {
@@ -284,7 +289,7 @@ const OPS = {
   "add-note": ["Add Note", "Record visit note (increments visits)"],
   "doctors": ["Doctors", "View doctor queues or add a doctor"],
   "book-appointment": ["Book Appointment", "Search patient, pick department/doctor, date/time, type"],
-  "beds": ["Beds", "Assign or free hospital beds (1–10)"],
+  "beds": ["Beds", "Assign or free hospital beds (each bed belongs to a ward)"],
   "pharmacy": ["Pharmacy Queue", "FIFO medicine counter queue"],
   "shifts": ["Shifts", "Circular doctor duty rotation"],
   "dashboard": ["Dashboard", "Live hospital overview"],
@@ -296,6 +301,7 @@ const OPS = {
   "lab": ["Laboratory", "Lab test catalogue, orders, sample collection and results"],
   "staff": ["Staff Management", "Non-doctor staff — roles, shifts, departments and status"],
   "records": ["Medical Records", "One patient's full history timeline + the doctor's clinical entries"],
+  "wards": ["Wards", "Wards with their beds — occupancy, add/move/remove beds"],
   "schedule": ["Schedule", "Appointments by date — today or any day"],
   "all-appointments": ["All Appointments", "Search, filter, sort and export every appointment"],
   "availability": ["Doctor Availability", "Working days, hours, breaks, slots and leave per doctor"],
@@ -331,7 +337,7 @@ const OP_NAV = {
   "settings": "settings", "change-password": "settings",
   "users": "settings", "dashboard": "dashboard",
   "notifications": "notifications", "lab": "lab",
-  "staff": "staff", "records": "records",
+  "staff": "staff", "records": "records", "wards": "wards",
 };
 function setActiveNav(key) {
   document.querySelectorAll("#side-nav .nav-item, #side-nav .nav-sub").forEach((el) => {
@@ -380,6 +386,7 @@ function openOp(op) {
     "opd-ipd": renderOpdIpd,
     "staff": renderStaff,
     "records": renderRecords,
+    "wards": renderWards,
   })[op]();
 }
 
@@ -415,6 +422,7 @@ const NAV = [
   ] },
   { key: "departments", label: "Departments", icon: "building", view: "departments" },
   { key: "beds", label: "Bed & Ward Management", icon: "bed", op: "beds" },
+  { key: "wards", label: "Wards", icon: "ward", op: "wards" },
   { key: "opd", label: "OPD / IPD Management", icon: "clipboard", op: "opd-ipd" },
   { key: "lab", label: "Laboratory Management", icon: "flask", op: "lab" },
   { key: "pharmacy", label: "Pharmacy Management", icon: "pill", op: "pharmacy" },
@@ -432,6 +440,7 @@ const ICONS = {
   cal: '<rect x="3" y="5" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 10h18M8 3v4M16 3v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   building: '<rect x="4" y="3" width="16" height="18" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 7h2M14 7h2M8 11h2M14 11h2M8 15h2M14 15h2M10 21v-3h4v3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   bed: '<path d="M3 18v-6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v6M3 18h18M3 18v2m18-2v2M6 10V6h12v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="7.5" cy="8" r="1" fill="currentColor"/>',
+  ward: '<path d="M4 21V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v16M4 21h16M9 21v-6h6v6M9 11h2M13 11h2M9 7h2M13 7h2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   clipboard: '<rect x="5" y="4" width="14" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 4.5V3h6v1.5M9 11h6M9 15h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   flask: '<path d="M9 3h6M10 3v5.5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8.5V3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 14h9" stroke="currentColor" stroke-width="2"/>',
   pill: '<path d="M10.5 20.5 3 13a4.5 4.5 0 0 1 6.4-6.4l7.5 7.5a4.5 4.5 0 0 1-6.4 6.4zM14 7l3 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="m8 12 2 2M11 9l2 2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
@@ -1077,6 +1086,9 @@ async function renderOpdIpdSection(slot, p) {
   const docs = state ? state.doctors : [];
   const bedsRes = await api("/api/ipd/beds");
   const freeBeds = bedsRes.ok ? (bedsRes.beds || []).filter((b) => b.free).map((b) => b.bed_no) : [];
+  /* Step 18: ward-first admission — the wards with their free beds. */
+  const wardsRes = await api("/api/wards");
+  const wardOptions = wardsRes.ok ? (wardsRes.wards || []).filter((w) => w.free > 0) : [];
   slot.innerHTML = `
     <div class="card" style="margin-top:12px">
       <h3>OPD / IPD</h3>
@@ -1118,15 +1130,14 @@ async function renderOpdIpdSection(slot, p) {
             <select name="doctor_id">
               ${docs.map((d) => `<option value="${d.id}">${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
             </select></div>
-          <div class="field"><label>Bed (free: ${freeBeds.join(", ")})</label>
-            <select name="bed_no">
-              ${freeBeds.map((b) => `<option value="${b}">Bed ${b}</option>`).join("")}
+          <div class="field"><label>Ward (pick the ward first)</label>
+            <select name="ward_id" class="ipd-ward-sel">
+              ${wardOptions.map((w) => `<option value="${w.id}">${esc(w.name)} — free: ${w.beds.filter((b) => b.free).map((b) => b.bed_no).join(", ")}</option>`).join("")}
             </select></div>
         </div>
         <div class="field-row">
-          <div class="field"><label>Ward</label>
-            <select name="ward">
-              ${["General", "Male", "Female", "Children", "ICU"].map((w) => `<option>${w}</option>`).join("")}
+          <div class="field"><label>Bed (free in this ward)</label>
+            <select name="bed_no" class="ipd-bed-sel">
             </select></div>
           <div class="field"><label>Reason / diagnosis</label>
             <input type="text" name="reason" placeholder="e.g. Typhoid — needs IV fluids"></div>
@@ -1155,6 +1166,18 @@ async function renderOpdIpdSection(slot, p) {
   }
   const admitForm = slot.querySelector(`[data-opd-admit-form="${p.id}"]`);
   if (admitForm) {
+    /* Step 18: the bed list follows the chosen ward. */
+    const wardSel = admitForm.querySelector(".ipd-ward-sel");
+    const bedSel = admitForm.querySelector(".ipd-bed-sel");
+    const fillBeds = () => {
+      const w = wardOptions.find((x) => String(x.id) === wardSel.value);
+      const free = w ? w.beds.filter((b) => b.free) : [];
+      bedSel.innerHTML = free.map((b) => `<option value="${b.bed_no}">Bed ${b.bed_no}</option>`).join("");
+    };
+    if (wardSel && bedSel) {
+      fillBeds();
+      wardSel.addEventListener("change", fillBeds);
+    }
     admitForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const f = new FormData(admitForm);
@@ -1162,7 +1185,7 @@ async function renderOpdIpdSection(slot, p) {
         patient_id: p.id,
         doctor_id: f.get("doctor_id"),
         bed_no: Number(f.get("bed_no")),
-        ward: f.get("ward"),
+        ward_id: Number(f.get("ward_id")),
         reason: (f.get("reason") || "").trim(),
       });
       toast(r.ok ? r.message : errOf(r), !r.ok);
@@ -1451,9 +1474,10 @@ async function renderOpdIpd() {
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (status) params.set("status", status);
-    const [bedsRes, res] = await Promise.all([
+    const [bedsRes, res, wardsRes] = await Promise.all([
       api("/api/ipd/beds"),
       api(`/api/ipd/admissions?${params.toString()}`),
+      api("/api/wards"),
     ]);
     if (!res.ok) {
       box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
@@ -1461,19 +1485,37 @@ async function renderOpdIpd() {
     }
     const beds = bedsRes.ok ? (bedsRes.beds || []) : [];
     const freeBeds = beds.filter((b) => b.free).map((b) => b.bed_no);
+    /* Step 18: beds grouped by ward (the API already groups them;
+       fall back to grouping by the bed's ward name). */
+    const wardGroups = bedsRes.ok && bedsRes.wards
+      ? bedsRes.wards
+      : (() => {
+        const byName = {};
+        beds.forEach((b) => {
+          (byName[b.ward_name || "—"] = byName[b.ward_name || "—"] || []).push(b);
+        });
+        return Object.entries(byName).map(([name, bs]) => ({
+          name, beds: bs, occupied: bs.filter((x) => !x.free).length,
+          bed_count: bs.length,
+        }));
+      })();
+    const wards = wardsRes.ok ? (wardsRes.wards || []) : [];
     const rows = res.ipd_admissions || [];
     const current = rows.filter((a) => a.status === "Admitted");
     const history = rows.filter((a) => a.status === "Discharged");
+    const wardOptions = wards.filter((w) => w.free > 0);
     box.innerHTML = `
       <h3 style="margin:14px 0 8px">IPD Admissions — Bed Occupancy (${beds.length - freeBeds.length} / ${beds.length} occupied)</h3>
-      ${beds.length ? `<table class="tbl"><thead><tr>
-        <th>Bed</th><th>Patient</th><th>Ward</th><th>Admission</th>
-      </tr></thead><tbody>
-      ${beds.map((b) => `<tr><td>Bed ${b.bed_no}</td>
-        <td>${b.free ? "Free" : esc(b.patient_name || "") + ` (#${b.patient_id})`}</td>
-        <td>${esc(b.ward)}</td>
-        <td>${b.admission_id ? `#${b.admission_id}` : "—"}</td></tr>`).join("")}
-      </tbody></table>` : `<p class="muted">No bed data.</p>`}
+      ${wardGroups.length ? wardGroups.map((g) => `
+        <h4 style="margin:10px 0 4px">${esc(g.name)} — ${g.occupied} / ${g.bed_count} occupied</h4>
+        <table class="tbl"><thead><tr>
+          <th>Bed</th><th>Patient</th><th>Ward</th><th>Admission</th>
+        </tr></thead><tbody>
+        ${g.beds.map((b) => `<tr><td>Bed ${b.bed_no}</td>
+          <td>${b.free ? "Free" : esc(b.patient_name || "") + ` (#${b.patient_id})`}</td>
+          <td>${esc(b.ward)}</td>
+          <td>${b.admission_id ? `#${b.admission_id}` : "—"}</td></tr>`).join("")}
+        </tbody></table>`).join("") : `<p class="muted">No bed data.</p>`}
       <div class="field-row" style="margin:12px 0">
         <input type="text" id="ipd-q" placeholder="Search patient name or ward…" value="${esc(q)}" style="flex:1">
         <select id="ipd-status" style="flex:1">
@@ -1494,13 +1536,12 @@ async function renderOpdIpd() {
             </select></div>
         </div>
         <div class="field-row">
-          <div class="field"><label>Bed (free: ${freeBeds.join(", ")})</label>
-            <select name="bed_no">
-              ${freeBeds.map((b) => `<option value="${b}">Bed ${b}</option>`).join("")}
+          <div class="field"><label>Ward (pick the ward first)</label>
+            <select name="ward_id" id="ipd-ward">
+              ${wardOptions.map((w) => `<option value="${w.id}">${esc(w.name)} — free: ${w.beds.filter((b) => b.free).map((b) => b.bed_no).join(", ")}</option>`).join("")}
             </select></div>
-          <div class="field"><label>Ward</label>
-            <select name="ward">
-              ${["General", "Male", "Female", "Children", "ICU"].map((w) => `<option>${w}</option>`).join("")}
+          <div class="field"><label>Bed (free in this ward)</label>
+            <select name="bed_no" id="ipd-bed">
             </select></div>
         </div>
         <div class="field"><label>Reason / diagnosis</label>
@@ -1526,6 +1567,19 @@ async function renderOpdIpd() {
       document.getElementById("ipd-status").value));
     const form = box.querySelector("#f-ipd-admit");
     if (form) {
+      /* Step 18: the bed list follows the chosen ward — only that
+         ward's free beds are offered. */
+      const wardSel = form.querySelector("#ipd-ward");
+      const bedSel = form.querySelector("#ipd-bed");
+      const fillBeds = () => {
+        const w = wardOptions.find((x) => String(x.id) === wardSel.value);
+        const free = w ? w.beds.filter((b) => b.free) : [];
+        bedSel.innerHTML = free.map((b) => `<option value="${b.bed_no}">Bed ${b.bed_no}</option>`).join("");
+      };
+      if (wardSel && bedSel) {
+        fillBeds();
+        wardSel.addEventListener("change", fillBeds);
+      }
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const f = new FormData(form);
@@ -1533,7 +1587,7 @@ async function renderOpdIpd() {
           patient_id: Number(f.get("patient_id")),
           doctor_id: f.get("doctor_id"),
           bed_no: Number(f.get("bed_no")),
-          ward: f.get("ward"),
+          ward_id: Number(f.get("ward_id")),
           reason: (f.get("reason") || "").trim(),
         });
         toast(r.ok ? r.message : errOf(r), !r.ok);
@@ -1912,6 +1966,160 @@ async function renderRecords() {
     pendingRecordsPatientId = null;
     loadHistory(pid);
   }
+}
+
+/* Step 18: the Wards view — every ward with its beds and occupancy
+   figures, the ward's beds (bed number, status, patient when
+   occupied), an Add Ward form, Edit/Delete ward, and add-bed /
+   move-bed / remove-bed controls. Managing wards and beds is Admin
+   only; Doctors and Receptionists only view. An occupied bed can
+   never be moved or removed, and a ward with beds can never be
+   deleted — the server refuses both with a plain message. */
+async function renderWards() {
+  const canManage = currentUser && currentUser.role === "Admin";
+  body.innerHTML = `
+    <div id="wards-list"><p class="muted">Loading wards…</p></div>
+    <div id="ward-detail"></div>`;
+  const loadWards = async () => {
+    const box = document.getElementById("wards-list");
+    if (!box) return;
+    const res = await api("/api/wards");
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const wards = res.wards || [];
+    box.innerHTML = `
+      <h3 style="margin:6px 0 8px">Wards (${wards.length}) — ${res.total_beds || 0} beds</h3>
+      ${wards.length ? `<table class="tbl"><thead><tr>
+        <th>Ward</th><th>Beds</th><th>Occupied</th><th>Free</th><th>Occupancy</th><th>Notes</th>
+        ${canManage ? `<th>Actions</th>` : ""}
+      </tr></thead><tbody>
+      ${wards.map((w) => `<tr><td><b>${esc(w.name)}</b> (#${w.id})</td>
+        <td>${w.bed_count}</td><td>${w.occupied}</td><td>${w.free}</td>
+        <td>${w.occupancy_pct}%</td><td>${esc(w.notes || "—")}</td>
+        <td><div class="btn-row">
+          <button type="button" class="btn btn-ghost" data-ward-view="${w.id}">View Beds</button>
+          ${canManage ? `
+          <button type="button" class="btn btn-ghost" data-ward-add-bed="${w.id}">+ Bed</button>
+          <button type="button" class="btn btn-ghost" data-ward-edit="${w.id}">Edit</button>
+          <button type="button" class="btn btn-danger" data-ward-del="${w.id}">Delete</button>` : ""}
+        </div></td>
+      </tr>`).join("")}
+      </tbody></table>` : `<p class="muted">No wards yet.</p>`}
+      ${canManage ? `
+      <form class="form-grid" id="f-ward" style="margin-top:12px">
+        <h3>Add Ward</h3>
+        <div class="field"><label>Ward name</label>
+          <input type="text" name="name" placeholder="e.g. Emergency Ward" required></div>
+        <div class="field"><label>Notes (optional)</label>
+          <input type="text" name="notes"></div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Add Ward</button></div>
+      </form>` : ""}`;
+    box.querySelectorAll("[data-ward-view]").forEach((b) => {
+      b.addEventListener("click", () => loadWardDetail(Number(b.dataset.wardView)));
+    });
+    box.querySelectorAll("[data-ward-add-bed]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const wid = Number(b.dataset.wardAddBed);
+        const r = await api(`/api/wards/${wid}/beds`, "POST", {});
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { loadWards(); loadWardDetail(wid); }
+      });
+    });
+    box.querySelectorAll("[data-ward-edit]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const wid = Number(b.dataset.wardEdit);
+        const name = prompt("New ward name (blank keeps it):", "");
+        if (name === null) return;
+        const notes = prompt("New notes (blank keeps them):", "");
+        if (notes === null) return;
+        const body = {};
+        if (name.trim()) body.name = name.trim();
+        if (notes.trim()) body.notes = notes.trim();
+        if (!Object.keys(body).length) { toast("Nothing to change.", true); return; }
+        const r = await api(`/api/wards/${wid}`, "POST", body);
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadWards();
+      });
+    });
+    box.querySelectorAll("[data-ward-del]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const wid = Number(b.dataset.wardDel);
+        if (!confirm(`Delete ward #${wid}?\n\nIt can only be deleted when it has no beds at all — move or remove its beds first.`)) return;
+        const r = await api(`/api/wards/${wid}`, "DELETE");
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { loadWards(); document.getElementById("ward-detail").innerHTML = ""; }
+      });
+    });
+    const form = box.querySelector("#f-ward");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const r = await api("/api/wards", "POST", {
+          name: f.get("name"),
+          notes: (f.get("notes") || "").trim(),
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadWards();
+      });
+    }
+  };
+  const loadWardDetail = async (wid) => {
+    const box = document.getElementById("ward-detail");
+    if (!box) return;
+    const res = await api(`/api/wards/${wid}`);
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const w = res.ward;
+    const wardsRes = await api("/api/wards");
+    const wards = wardsRes.ok ? (wardsRes.wards || []) : [];
+    box.innerHTML = `
+      <div class="card" style="margin-top:12px">
+        <h3>${esc(w.name)} <span class="muted">(#${w.id} — ${w.occupied} / ${w.bed_count} occupied, ${w.occupancy_pct}%)</span></h3>
+        ${w.beds.length ? `<table class="tbl"><thead><tr>
+          <th>Bed</th><th>Status</th><th>Patient</th><th>Admission</th>
+          ${canManage ? `<th>Actions</th>` : ""}
+        </tr></thead><tbody>
+        ${w.beds.map((b) => `<tr><td>Bed ${b.bed_no}</td>
+          <td>${b.free ? "Free" : "Occupied"}</td>
+          <td>${b.free ? "—" : esc(b.patient_name || "") + ` (#${b.patient_id})`}</td>
+          <td>${b.admission_id ? `#${b.admission_id}` : "—"}</td>
+          ${canManage ? `<td><div class="btn-row">
+            ${b.free ? `
+            <select data-bed-move="${b.bed_no}" title="Move this bed to another ward">
+              <option value="">Move to…</option>
+              ${wards.filter((x) => x.id !== w.id).map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("")}
+            </select>
+            <button type="button" class="btn btn-danger" data-bed-del="${b.bed_no}">Remove Bed</button>` : `<span class="muted">Occupied — cannot move or remove</span>`}
+          </div></td>` : ""}
+        </tr>`).join("")}
+        </tbody></table>` : `<p class="muted">This ward has no beds yet — Admin adds one with the "+ Bed" button above.</p>`}
+      </div>`;
+    box.querySelectorAll("[data-bed-move]").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const toWard = Number(sel.value);
+        if (!toWard) return;
+        const bedNo = Number(sel.dataset.bedMove);
+        const r = await api(`/api/wards/${w.id}/beds/${bedNo}/move`, "POST", { to_ward_id: toWard });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { loadWards(); loadWardDetail(w.id); }
+      });
+    });
+    box.querySelectorAll("[data-bed-del]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const bedNo = Number(b.dataset.bedDel);
+        if (!confirm(`Remove Bed ${bedNo} from ${w.name}?`)) return;
+        const r = await api(`/api/wards/${w.id}/beds/${bedNo}`, "DELETE");
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { loadWards(); loadWardDetail(w.id); }
+      });
+    });
+  };
+  loadWards();
 }
 
 function renderFindPatient(msg = "", ok = true) {
@@ -2650,18 +2858,19 @@ function renderBook(msg = "", ok = true) {
 
 function renderBeds(msg = "", ok = true) {
   const beds = state ? state.beds : [];
+  const maxBed = beds.reduce((m, b) => Math.max(m, b.bed), 0);
   body.innerHTML = `
     ${msgHtml(msg, ok)}
     ${state ? "" : offlineBanner()}
     <div class="beds-grid">
       ${beds.map((b) => `<div class="bed ${b.status === "Free" ? "free" : "occ"}">
-          Bed ${b.bed}<small>${b.status === "Free" ? "Free" : "Patient " + b.patient_id}</small>
+          Bed ${b.bed}<small>${esc(b.ward || "")}</small><small>${b.status === "Free" ? "Free" : "Patient " + b.patient_id}</small>
         </div>`).join("")}
     </div>
     <form id="f-bed" class="form-grid">
       <div class="field-row">
-        <div class="field"><label>Bed (1–10)</label>
-          <input type="number" name="bed" min="1" max="10" placeholder="e.g. 3" required></div>
+        <div class="field"><label>Bed (1–${maxBed || 10})</label>
+          <input type="number" name="bed" min="1" max="${maxBed || 10}" placeholder="e.g. 3" required></div>
         <div class="field"><label>Patient ID</label>
           <input type="number" name="patient_id" min="1" placeholder="e.g. 101" required></div>
       </div>
@@ -3628,6 +3837,7 @@ async function renderReports() {
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">OPD Visits Completed</span><span class="stat-num">${r.opd_ipd.opd_completed}</span></div></div>
       <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">OPD Waiting / In Consultation</span><span class="stat-num">${r.opd_ipd.opd_waiting} / ${r.opd_ipd.opd_in_consultation}</span></div></div>
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Current Admissions / Bed Occupancy</span><span class="stat-num">${r.opd_ipd.admissions_current} / ${r.opd_ipd.bed_occupancy_pct}%</span></div></div>` : ""}
+      ${(r.opd_ipd && r.opd_ipd.wards) ? `<p class="muted">Bed occupancy by ward: ${r.opd_ipd.wards.map((w) => `${esc(w.name)} ${w.occupied}/${w.total} (${w.occupancy_pct}%)`).join(" · ")}</p>` : ""}
       ${r.staff ? `
       <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Total Staff</span><span class="stat-num">${r.staff.total}</span></div></div>
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Active Staff / On Leave</span><span class="stat-num">${r.staff.active} / ${r.staff.on_leave}</span></div></div>` : ""}
