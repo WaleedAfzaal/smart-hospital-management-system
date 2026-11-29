@@ -53,6 +53,12 @@ const OP_PERMS = {
      open them — a Doctor linked to one doctor only sees their own
      queue's notifications and figures. The server enforces it. */
   "notifications": ["Admin", "Doctor", "Receptionist"],
+  /* Step 14 (Laboratory): every role may open it — a Doctor linked
+     to one doctor only sees that doctor's orders. Ordering is
+     Admin/Doctor, collecting is Admin/Receptionist, results are
+     Admin or the ordering Doctor, the catalogue is Admin only.
+     The server enforces it; the forms just hide those buttons. */
+  "lab": ["Admin", "Doctor", "Receptionist"],
 };
 
 function canUse(op) {
@@ -75,6 +81,13 @@ function statusTagClass(status) {
     "Checked In": "tag-checkin", "In Progress": "tag-progress",
     "Completed": "tag-done", "Cancelled": "tag-cancel",
     "No Show": "tag-noshow"}[status] || "tag-nor";
+}
+
+/* Step 14 (Laboratory): status colours for lab orders — the same
+   chip classes as appointment statuses. */
+function labTagClass(status) {
+  return {"Ordered": "tag-pending", "Sample Collected": "tag-progress",
+    "Completed": "tag-done", "Cancelled": "tag-cancel"}[status] || "tag-nor";
 }
 
 function applyRoleVisibility() {
@@ -247,6 +260,7 @@ const OPS = {
   "change-password": ["Change Password", "Change your own password"],
   "billing": ["Billing", "Bills from appointments + extra charges"],
   "reports": ["Reports & Analytics", "Daily, weekly, monthly — appointments, doctors, departments, revenue"],
+  "lab": ["Laboratory", "Lab test catalogue, orders, sample collection and results"],
   "schedule": ["Schedule", "Appointments by date — today or any day"],
   "all-appointments": ["All Appointments", "Search, filter, sort and export every appointment"],
   "availability": ["Doctor Availability", "Working days, hours, breaks, slots and leave per doctor"],
@@ -281,7 +295,7 @@ const OP_NAV = {
   "reports": "reports", "departments": "departments",
   "settings": "settings", "change-password": "settings",
   "users": "settings", "dashboard": "dashboard",
-  "notifications": "notifications",
+  "notifications": "notifications", "lab": "lab",
 };
 function setActiveNav(key) {
   document.querySelectorAll("#side-nav .nav-item, #side-nav .nav-sub").forEach((el) => {
@@ -326,6 +340,7 @@ function openOp(op) {
     "availability": renderAvailability,
     "holidays": renderHolidays,
     "notifications": renderNotifications,
+    "lab": renderLab,
   })[op]();
 }
 
@@ -363,8 +378,7 @@ const NAV = [
   { key: "beds", label: "Bed & Ward Management", icon: "bed", op: "beds" },
   { key: "opd", label: "OPD / IPD Management", icon: "clipboard", soon: true,
     note: "OPD / IPD Management is part of the plan and comes in a later step. For now, patients are admitted through Bed & Ward Management and appointments through Schedule." },
-  { key: "lab", label: "Laboratory Management", icon: "flask", soon: true,
-    note: "Laboratory Management is part of the plan and comes in a later step. Lab charges can already be added to a bill from Billing & Payments." },
+  { key: "lab", label: "Laboratory Management", icon: "flask", op: "lab" },
   { key: "pharmacy", label: "Pharmacy Management", icon: "pill", op: "pharmacy" },
   { key: "billing", label: "Billing & Payments", icon: "bill", op: "billing" },
   { key: "staff", label: "Staff Management", icon: "staff", soon: true,
@@ -544,10 +558,12 @@ function patientCard(p) {
     <div class="btn-row" style="margin-top:10px">
       ${canDischarge ? `<button type="button" class="btn btn-primary" data-discharge-patient="${p.id}">Discharge</button>` : ""}
       <button type="button" class="btn btn-ghost" data-prescriptions-patient="${p.id}">Prescriptions</button>
+      <button type="button" class="btn btn-ghost" data-lab-patient="${p.id}">Lab Tests</button>
     </div>
     <div data-discharge-slot="${p.id}"></div>
     <div data-edit-slot="${p.id}"></div>
     <div data-rx-slot="${p.id}"></div>
+    <div data-lab-slot="${p.id}"></div>
   </div>`;
 }
 
@@ -644,6 +660,18 @@ function wirePatientCard(container, p) {
       if (slot.dataset.open === "1") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
       slot.dataset.open = "1";
       await renderRxSection(slot, p);
+    });
+  }
+  /* Step 14: Lab Tests button — opens the lab section under the
+     card (orders + results + order form + collect/result/cancel). */
+  const labBtn = container.querySelector(`[data-lab-patient="${p.id}"]`);
+  if (labBtn) {
+    labBtn.addEventListener("click", async () => {
+      const slot = container.querySelector(`[data-lab-slot="${p.id}"]`);
+      if (!slot) return;
+      if (slot.dataset.open === "1") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
+      slot.dataset.open = "1";
+      await renderLabSection(slot, p);
     });
   }
   /* Step 13: discharge history — the latest discharge (if any) under
@@ -795,6 +823,294 @@ async function renderPrescriptionDetail(id) {
       <button type="button" class="btn btn-primary" id="rx-print">Print</button>
     </div>`;
   document.getElementById("rx-print").addEventListener("click", () => window.print());
+}
+
+/* Step 14: one lab order as a table row (used by the patient-card
+   lab section and by the full Laboratory view) + the Collect /
+   Result / Cancel buttons on it. The server enforces every role
+   rule; this only hides buttons. */
+function labOrderRow(o, canCollect, canResult, canCancel) {
+  const result = o.status === "Completed"
+    ? `${esc(o.result_value || "—")}${o.result_unit ? ` ${esc(o.result_unit)}` : ""}${o.flag ? ` <span class="tag ${o.flag === "Normal" ? "tag-done" : "tag-cancel"}">${esc(o.flag)}</span>` : ""}`
+    : "—";
+  return `<tr><td>#${o.id}</td><td>${esc(o.date)}</td><td>${esc(o.test_name)}</td>
+    <td>${esc(o.patient_name)} (#${o.patient_id})</td><td>${esc(o.doctor_name)}</td>
+    <td>Rs ${o.price}</td><td><span class="tag ${labTagClass(o.status)}">${esc(o.status)}</span></td>
+    <td>${result}</td>
+    <td><div class="btn-row">
+      ${canCollect && o.status === "Ordered" ? `<button type="button" class="btn btn-primary" data-lab-collect="${o.id}">Collect</button>` : ""}
+      ${canResult && o.status === "Sample Collected" ? `<button type="button" class="btn btn-primary" data-lab-result="${o.id}">Enter Result</button>` : ""}
+      ${canCancel && (o.status === "Ordered" || o.status === "Sample Collected") ? `<button type="button" class="btn btn-ghost" data-lab-cancel="${o.id}">Cancel</button>` : ""}
+    </div></td></tr>`;
+}
+
+function wireLabOrderButtons(container, onDone) {
+  container.querySelectorAll("[data-lab-collect]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const r = await api(`/api/lab-orders/${b.dataset.labCollect}/collect`, "POST", {});
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok && onDone) onDone();
+    });
+  });
+  container.querySelectorAll("[data-lab-result]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const value = prompt("Result value (e.g. 98 or Negative):", "");
+      if (value === null || !value.trim()) return;
+      const unit = prompt("Unit (optional, e.g. mg/dL):", "") || "";
+      const remarks = prompt("Remarks (optional):", "") || "";
+      const r = await api(`/api/lab-orders/${b.dataset.labResult}/result`, "POST", {
+        value: value.trim(), unit: unit.trim(), remarks: remarks.trim(),
+      });
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok && onDone) onDone();
+    });
+  });
+  container.querySelectorAll("[data-lab-cancel]").forEach((b) => {
+    b.addEventListener("click", async () => {
+      if (!confirm(`Cancel lab order #${b.dataset.labCancel}?`)) return;
+      const r = await api(`/api/lab-orders/${b.dataset.labCancel}/cancel`, "POST", {});
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok && onDone) onDone();
+    });
+  });
+}
+
+/* Step 14: the lab section under a patient card — the patient's
+   orders (with status, result and flag) plus an order form for
+   Admin/Doctor. The server enforces every role rule. */
+async function renderLabSection(slot, p) {
+  const res = await api(`/api/patients/${p.id}/lab-orders`);
+  if (!res.ok) {
+    slot.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+    return;
+  }
+  const list = res.lab_orders || [];
+  const canOrder = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const canCollect = currentUser && ["Admin", "Receptionist"].includes(currentUser.role);
+  const canResult = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const canCancel = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const docs = state ? state.doctors : [];
+  const testsRes = await api("/api/lab/tests");
+  const tests = testsRes.ok ? (testsRes.tests || []) : [];
+  slot.innerHTML = `
+    <div class="card" style="margin-top:12px">
+      <h3>Lab Tests</h3>
+      ${list.length ? `<table class="tbl"><thead><tr>
+        <th>Order</th><th>Date</th><th>Test</th><th>Patient</th><th>Doctor</th><th>Price</th><th>Status</th><th>Result</th><th>Actions</th>
+      </tr></thead><tbody>
+      ${list.map((o) => labOrderRow(o, canCollect, canResult, canCancel)).join("")}
+      </tbody></table>` : `<p class="muted">No lab tests ordered for this patient yet.</p>`}
+      ${canOrder ? `
+      <form class="form-grid" data-lab-order-form="${p.id}" style="margin-top:12px">
+        <h3>Order Lab Tests</h3>
+        ${docs.length ? `
+        <div class="field"><label>Doctor</label>
+          <select name="doctor_id">
+            ${docs.map((d) => `<option value="${d.id}"${currentUser && currentUser.doctor_id === d.id ? " selected" : ""}>${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
+          </select></div>` : `<p class="muted">No doctors yet — ask Admin to add one first.</p>`}
+        <div class="field"><label>Appointment ID (optional)</label>
+          <input type="text" name="apt_id" placeholder="e.g. APT-0001"></div>
+        ${tests.length ? `
+        <div class="field"><label>Tests (tick one or more)</label>
+          ${tests.map((t) => `<label style="display:block"><input type="checkbox" name="test_ids" value="${t.id}"> ${esc(t.name)} (${esc(t.category)}) — Rs ${t.price}${t.normal_range ? ` — Normal: ${esc(t.normal_range)}` : ""}</label>`).join("")}
+        </div>` : `<p class="muted">The lab catalogue is empty — Admin adds tests in Laboratory Management.</p>`}
+        <div class="btn-row">
+          <button type="submit" class="btn btn-primary">Order Selected Tests</button>
+        </div>
+      </form>` : ""}
+    </div>`;
+  wireLabOrderButtons(slot, () => renderLabSection(slot, p));
+  const form = slot.querySelector(`[data-lab-order-form="${p.id}"]`);
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = new FormData(form);
+      const testIds = f.getAll("test_ids").map((x) => Number(x));
+      if (!testIds.length) { toast("Pick at least one lab test.", true); return; }
+      const r = await api(`/api/patients/${p.id}/lab-orders`, "POST", {
+        test_ids: testIds,
+        doctor_id: f.get("doctor_id"),
+        apt_id: (f.get("apt_id") || "").trim() || null,
+      });
+      toast(r.ok ? r.message : errOf(r), !r.ok);
+      if (r.ok) renderLabSection(slot, p);
+    });
+  }
+}
+
+/* Step 14: the full Laboratory view — the test catalogue (Admin
+   adds / edits / deletes), an order form, and all lab orders with
+   search + status filter. The sidebar "Soon" badge for Laboratory
+   is gone: this view is real. */
+async function renderLab() {
+  const canManage = currentUser && currentUser.role === "Admin";
+  const canOrder = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const canCollect = currentUser && ["Admin", "Receptionist"].includes(currentUser.role);
+  const canResult = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const canCancel = currentUser && ["Admin", "Doctor"].includes(currentUser.role);
+  const docs = state ? state.doctors : [];
+  body.innerHTML = `
+    <div id="lab-catalogue"><p class="muted">Loading catalogue…</p></div>
+    <div id="lab-orders"><p class="muted">Loading lab orders…</p></div>`;
+  const loadCatalogue = async () => {
+    const box = document.getElementById("lab-catalogue");
+    if (!box) return;
+    const res = await api("/api/lab/tests");
+    if (!res.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    const tests = res.tests || [];
+    box.innerHTML = `
+      <h3 style="margin:6px 0 8px">Lab Test Catalogue (${tests.length})</h3>
+      ${tests.length ? `<table class="tbl"><thead><tr>
+        <th>ID</th><th>Test</th><th>Category</th><th>Price</th><th>Normal Range</th><th>Notes</th>
+        ${canManage ? `<th>Actions</th>` : ""}
+      </tr></thead><tbody>
+      ${tests.map((t) => `<tr><td>#${t.id}</td><td>${esc(t.name)}</td><td>${esc(t.category)}</td>
+        <td>Rs ${t.price}</td><td>${esc(t.normal_range || "—")}</td><td>${esc(t.notes || "—")}</td>
+        ${canManage ? `<td><div class="btn-row">
+          <button type="button" class="btn btn-ghost" data-lab-edit-test="${t.id}">Edit</button>
+          <button type="button" class="btn btn-danger" data-lab-del-test="${t.id}">Delete</button>
+        </div></td>` : ""}
+      </tr>`).join("")}
+      </tbody></table>` : `<p class="muted">The lab catalogue is empty — Admin adds the first test below.</p>`}
+      ${canManage ? `
+      <form class="form-grid" id="f-lab-test" style="margin-top:12px">
+        <h3>Add Lab Test</h3>
+        <div class="field"><label>Test name</label>
+          <input type="text" name="name" placeholder="e.g. Blood Sugar (Fasting)" required></div>
+        <div class="field-row">
+          <div class="field"><label>Category</label>
+            <select name="category">
+              <option>Blood</option><option>Urine</option><option>Imaging</option><option>Other</option>
+            </select></div>
+          <div class="field"><label>Price (Rs)</label>
+            <input type="number" name="price" min="0" value="0" required></div>
+        </div>
+        <div class="field"><label>Normal range</label>
+          <input type="text" name="normal_range" placeholder="e.g. 70-110 mg/dL (blank if none)"></div>
+        <div class="field"><label>Notes (optional)</label>
+          <input type="text" name="notes"></div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Add Test</button></div>
+      </form>` : ""}`;
+    box.querySelectorAll("[data-lab-del-test]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        if (!confirm(`Delete lab test #${b.dataset.labDelTest}?\n\nIt cannot be deleted if it already has orders.`)) return;
+        const r = await api(`/api/lab/tests/${b.dataset.labDelTest}`, "DELETE");
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { loadCatalogue(); loadOrders(); }
+      });
+    });
+    box.querySelectorAll("[data-lab-edit-test]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const name = prompt("New test name (blank keeps it):", "");
+        if (name === null) return;
+        const priceRaw = prompt("New price in Rs (blank keeps it):", "");
+        if (priceRaw === null) return;
+        const body = {};
+        if (name.trim()) body.name = name.trim();
+        if (priceRaw.trim()) body.price = Number(priceRaw.trim());
+        if (!Object.keys(body).length) { toast("Nothing to change.", true); return; }
+        const r = await api(`/api/lab/tests/${b.dataset.labEditTest}`, "POST", body);
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) { loadCatalogue(); loadOrders(); }
+      });
+    });
+    const form = box.querySelector("#f-lab-test");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const r = await api("/api/lab/tests", "POST", {
+          name: f.get("name"), category: f.get("category"),
+          price: Number(f.get("price") || 0),
+          normal_range: (f.get("normal_range") || "").trim(),
+          notes: (f.get("notes") || "").trim(),
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadCatalogue();
+      });
+    }
+  };
+  const loadOrders = async (q = "", status = "") => {
+    const box = document.getElementById("lab-orders");
+    if (!box) return;
+    const params = new URLSearchParams();
+    if (status) params.set("status", status);
+    if (q) params.set("q", q);
+    const all = await api(`/api/lab-orders?${params.toString()}`);
+    if (!all.ok) {
+      box.innerHTML = `<div class="msg msg-err">${esc(errOf(all))}</div>`;
+      return;
+    }
+    const orders = all.lab_orders || [];
+    box.innerHTML = `
+      <h3 style="margin:14px 0 8px">Lab Orders (${orders.length})</h3>
+      <div class="field-row" style="margin-bottom:12px">
+        <input type="text" id="lab-q" placeholder="Search patient or test…" value="${esc(q)}" style="flex:1">
+        <select id="lab-status" style="flex:1">
+          <option value="">All statuses</option>
+          ${["Ordered", "Sample Collected", "Completed", "Cancelled"].map((s) => `<option value="${s}"${status === s ? " selected" : ""}>${s}</option>`).join("")}
+        </select>
+        <button type="button" id="lab-filter" class="btn btn-primary">Filter</button>
+      </div>
+      ${canOrder ? `
+      <form class="form-grid" id="f-lab-order" style="margin-bottom:12px">
+        <h3>Order Lab Tests</h3>
+        <div class="field-row">
+          <div class="field"><label>Patient ID</label>
+            <input type="number" name="patient_id" min="1" placeholder="e.g. 101" required></div>
+          <div class="field"><label>Doctor</label>
+            <select name="doctor_id">
+              ${docs.map((d) => `<option value="${d.id}"${currentUser && currentUser.doctor_id === d.id ? " selected" : ""}>${esc(d.name)} (${esc(d.spec)})</option>`).join("")}
+            </select></div>
+        </div>
+        <div class="field"><label>Appointment ID (optional)</label>
+          <input type="text" name="apt_id" placeholder="e.g. APT-0001"></div>
+        <div class="field"><label>Tests (tick one or more)</label>
+          <span data-lab-test-picks>Loading tests…</span>
+        </div>
+        <div class="btn-row"><button type="submit" class="btn btn-primary">Order Selected Tests</button></div>
+      </form>` : ""}
+      ${orders.length ? `<table class="tbl"><thead><tr>
+        <th>Order</th><th>Date</th><th>Test</th><th>Patient</th><th>Doctor</th><th>Price</th><th>Status</th><th>Result</th><th>Actions</th>
+      </tr></thead><tbody>
+      ${orders.map((o) => labOrderRow(o, canCollect, canResult, canCancel)).join("")}
+      </tbody></table>` : `<p class="muted">No lab orders yet.</p>`}`;
+    wireLabOrderButtons(box, () => loadOrders(
+      document.getElementById("lab-q") ? document.getElementById("lab-q").value : "",
+      document.getElementById("lab-status") ? document.getElementById("lab-status").value : ""));
+    document.getElementById("lab-filter").addEventListener("click", () => loadOrders(
+      document.getElementById("lab-q").value,
+      document.getElementById("lab-status").value));
+    const testsRes = await api("/api/lab/tests");
+    const picks = box.querySelector("[data-lab-test-picks]");
+    if (picks) {
+      const tests = testsRes.ok ? (testsRes.tests || []) : [];
+      picks.innerHTML = tests.length
+        ? tests.map((t) => `<label style="display:block"><input type="checkbox" name="test_ids" value="${t.id}"> ${esc(t.name)} (${esc(t.category)}) — Rs ${t.price}</label>`).join("")
+        : "The lab catalogue is empty — Admin adds tests above.";
+    }
+    const form = box.querySelector("#f-lab-order");
+    if (form) {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const f = new FormData(form);
+        const testIds = f.getAll("test_ids").map((x) => Number(x));
+        if (!testIds.length) { toast("Pick at least one lab test.", true); return; }
+        const r = await api(`/api/patients/${f.get("patient_id")}/lab-orders`, "POST", {
+          test_ids: testIds,
+          doctor_id: f.get("doctor_id"),
+          apt_id: (f.get("apt_id") || "").trim() || null,
+        });
+        toast(r.ok ? r.message : errOf(r), !r.ok);
+        if (r.ok) loadOrders();
+      });
+    }
+  };
+  loadCatalogue();
+  loadOrders();
 }
 
 function renderFindPatient(msg = "", ok = true) {
@@ -2501,6 +2817,11 @@ async function renderReports() {
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">No Show</span><span class="stat-num">${r.no_show} (${r.no_show_rate}%)</span></div></div>
       <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Revenue (Paid Bills)</span><span class="stat-num">Rs ${r.revenue}</span></div></div>
       <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Unpaid in Period</span><span class="stat-num">Rs ${r.unpaid_total}</span></div></div>
+      ${r.lab ? `
+      <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Lab Tests Completed</span><span class="stat-num">${r.lab.completed}</span></div></div>
+      <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Lab Revenue (Completed Orders)</span><span class="stat-num">Rs ${r.lab.revenue}</span></div></div>
+      <div class="stat-card stat-blue"><div class="stat-text"><span class="stat-label">Lab Tests Ordered</span><span class="stat-num">${r.lab.ordered}</span></div></div>
+      <div class="stat-card stat-teal"><div class="stat-text"><span class="stat-label">Lab Samples Collected / Cancelled</span><span class="stat-num">${r.lab.collected} / ${r.lab.cancelled}</span></div></div>` : ""}
     </div>
     <div class="btn-row" style="margin-bottom:14px">
       <a class="btn btn-ghost" href="/api/reports/analytics.csv?${qs}" style="text-decoration:none">Export CSV ↓</a>

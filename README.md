@@ -357,6 +357,46 @@ to one doctor only ever sees that doctor's prescriptions.
   Dispense and View / Print buttons). The patient list (View Sorted)
   has a Status column with the same Discharged marker.
 
+## Laboratory Management
+
+Admin keeps a **lab test catalogue** — test name, category (Blood /
+Urine / Imaging / Other), price in rupees, normal range text (e.g.
+"70–110 mg/dL") and optional notes. It starts **empty** on a fresh
+install, like the doctor list: Admin adds the tests. A test can be
+edited at any time, and deleted only when no order references it
+(the delete is refused with a plain message otherwise).
+
+Admin and a Doctor can **order** one or more tests for a patient —
+linked to the patient, the ordering doctor and optionally one
+appointment (its APT ID). A Doctor orders only for their OWN patients
+(patients with an appointment under their linked doctor, under that
+same doctor); a Receptionist cannot order. Each order freezes the
+test's price and normal range at order time, so later catalogue edits
+never rewrite history. An order moves **Ordered → Sample Collected →
+Completed** (Admin or Receptionist collects the sample; Admin or the
+ordering Doctor enters the result), or **Cancelled** from Ordered or
+Sample Collected (Admin or the ordering Doctor). A Completed order can
+never be edited again, and a Cancelled order takes no results.
+
+**Entering a result:** value + unit + remarks. When the value is
+numeric and the test has a numeric normal range ("low–high"), the
+result is auto-flagged **Normal / High / Low**; when the value or the
+range is not numeric (e.g. "Negative"), the result is still saved and
+the flag stays blank.
+
+- **CLI:** menu **28. Laboratory** (manage the catalogue, order tests,
+  collect a sample, enter a result, cancel an order, view a patient's
+  lab history).
+- **Dashboard:** the sidebar **Laboratory Management** view (the
+  "Soon" badge is gone) — the catalogue with add / edit / delete, an
+  order form, and all lab orders with search (patient or test name)
+  and filters (status, doctor). Find Patient → the patient card has
+  a **Lab Tests** section (orders with status, results and flags, who
+  ordered, when) and an order form. **Reports & Analytics** shows lab
+  counts (ordered / collected / completed / cancelled) and lab revenue
+  from Completed orders, in the same period as the rest of the report
+  — the CSV and PDF exports carry the same lab block.
+
 ## Quick Start
 
 1. Clone the repository:

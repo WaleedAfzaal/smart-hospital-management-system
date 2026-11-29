@@ -269,6 +269,16 @@ def report_pdf(report):
     _text(f"No Show: {report['no_show']} ({report['no_show_rate']}%)")
     _text(f"Revenue (Paid bills): Rs {report['revenue']}")
     _text(f"Unpaid in period: Rs {report['unpaid_total']}")
+    # Step 14: the lab counts + lab revenue for the same period,
+    # when the report carries them (older reports have no "lab").
+    if report.get("lab"):
+        _heading("Laboratory")
+        _text(f"Lab tests ordered: {report['lab']['ordered']}")
+        _text(f"Samples collected: {report['lab']['collected']}")
+        _text(f"Lab tests completed: {report['lab']['completed']}")
+        _text(f"Lab orders cancelled: {report['lab']['cancelled']}")
+        _text(f"Lab revenue (Completed orders): "
+              f"Rs {report['lab']['revenue']}")
     _heading("By status")
     _table([("Status", _R_MARGIN, 20), ("Count", 300, 8)],
            [[s, str(report["by_status"][s])] for s in

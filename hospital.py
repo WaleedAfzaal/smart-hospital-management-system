@@ -111,6 +111,23 @@ discharges anyone and prescribes for anyone; a Doctor only
 discharges/prescribes their OWN patients (an appointment under their
 linked doctor) and never dispenses; a Receptionist cannot discharge
 or prescribe but CAN dispense and view the records.
+
+Step 14 (Laboratory Management): the first of the dashboard "Soon"
+modules. Admin keeps a catalogue of lab tests (name, category —
+Blood / Urine / Imaging / Other — price, normal range as plain text,
+notes); the catalogue starts empty and a test with orders can never
+be deleted. A lab order is one test ordered for one patient, linked
+to the ordering doctor and optionally one appointment; the test's
+price and normal range are copied into the order, so later catalogue
+edits never rewrite history. An order moves Ordered -> Sample
+Collected -> Completed (a result finishes it) and can be Cancelled
+from Ordered or Sample Collected. Entering a result auto-flags it
+Normal / High / Low when both the value and the range are numeric; a
+text result ("Negative") is saved with no flag. Admin orders anyone
+and enters any result; a Doctor only orders/enters results for their
+OWN patients (and only their own orders); a Receptionist collects
+samples and views — never orders or enters results. Lab counts and
+lab revenue (Completed orders' prices) feed the Reports & Analytics.
 """
 
 import csv
@@ -127,6 +144,7 @@ from availability import (Availability, WEEKDAY_NAMES, minutes_to_time,
 from billing import Billing
 from database import Database
 from discharge import DischargeStore
+from laboratory import LAB_CATEGORIES, LAB_ORDER_STATUSES, LabStore
 from notifications import Notifications
 from pdf_export import report_pdf
 from status_history import StatusHistory
@@ -548,6 +566,10 @@ class Hospital:
         # otherwise — see discharge.py). Database.save() never
         # touches them.
         self.discharge = DischargeStore(db_path)
+        # Step 14: lab tests + lab orders live in their own store
+        # (same file when a db is given, pure in-memory otherwise —
+        # see laboratory.py). Database.save() never touches them.
+        self.lab = LabStore(db_path)
         if self.db is not None:
             self.db.load(self)
 
@@ -926,6 +948,224 @@ class Hospital:
                 f"Role {role} cannot dispense prescriptions.")
         return self.discharge.dispense_prescription(
             prescription_id, dispensed_by, positions=positions)
+
+    # ------------------------------------------------ Step 14: laboratory
+    def add_lab_test(self, name, category="Other", price=0,
+                     normal_range="", notes="", role="Admin"):
+        """Add one test to the lab catalogue. Admin only
+        (PermissionError otherwise). Raises ValueError for a bad
+        name, category or price. Returns the stored test."""
+        if role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage the lab test catalogue.")
+        return self.lab.add_test(name, category, price,
+                                 normal_range, notes)
+
+    def edit_lab_test(self, test_id, name=None, category=None,
+                      price=None, normal_range=None, notes=None,
+                      role="Admin"):
+        """Change a catalogue test — only the fields you pass change.
+        Admin only. Orders already made keep the price and normal
+        range they were ordered with. Raises ValueError if the test
+        does not exist or a new value is invalid. Returns the
+        updated test."""
+        if role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage the lab test catalogue.")
+        return self.lab.edit_test(test_id, name, category, price,
+                                  normal_range, notes)
+
+    def delete_lab_test(self, test_id, role="Admin"):
+        """Remove a catalogue test. Admin only; refused with a plain
+        message when any order already references the test (those
+        orders are history). Returns True."""
+        if role != "Admin":
+            raise PermissionError(
+                "Only Admin can manage the lab test catalogue.")
+        return self.lab.delete_test(test_id)
+
+    def list_lab_tests(self, category=None):
+        """All catalogue tests in id order, optionally one category.
+        Every role may read the catalogue."""
+        return self.lab.list_tests(category=category)
+
+    def get_lab_test(self, test_id):
+        """One catalogue test, or None."""
+        return self.lab.get_test(test_id)
+
+    def order_lab_tests(self, pid, test_ids, doctor_id, apt_id=None,
+                        ordered_by="system", role="Admin",
+                        user_doctor_id=None):
+        """Order one or more lab tests for a patient — one order per
+        test, each copying the test's name, category, price and
+        normal range at order time.
+
+        Roles: Admin orders for any patient under any doctor; a
+        Doctor only orders for their OWN patients (an appointment
+        under their linked doctor — and the order must be under
+        that same doctor; a Doctor with no link may order under any
+        doctor); a Receptionist may not order at all
+        (PermissionError). Raises ValueError for an unknown patient
+        / doctor / appointment / test. Returns the created orders.
+        """
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        doctor_id = str(doctor_id or "").strip().upper()
+        doc = self.doctors_map.get(doctor_id)
+        if not doc:
+            raise ValueError("Doctor not found.")
+        if apt_id:
+            apt_doc, appt = self.get_appointment_by_id(apt_id)
+            if apt_doc is None or appt is None:
+                raise ValueError("Appointment not found.")
+            if appt["patient_id"] != pid:
+                raise ValueError(
+                    "That appointment belongs to another patient.")
+        if role == "Doctor":
+            if user_doctor_id is not None \
+                    and user_doctor_id.upper() != doctor_id:
+                raise PermissionError(
+                    "Doctors can only order lab tests as their own doctor.")
+            if user_doctor_id is not None and not \
+                    self._patient_has_appointment_with(pid, doctor_id):
+                raise PermissionError(
+                    "Doctors can only order lab tests for their own patients.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot order lab tests.")
+        return self.lab.order_tests(
+            pid, pat["name"], doc["id"], doc["name"], test_ids,
+            apt_id=(str(apt_id).strip() if apt_id else None),
+            ordered_by=ordered_by)
+
+    def get_lab_order(self, order_id):
+        """One lab order, or None."""
+        return self.lab.get_order(order_id)
+
+    def list_lab_orders(self, patient_id=None, doctor_id=None,
+                        status=None, q=None, role="Admin",
+                        user_doctor_id=None):
+        """Lab orders, newest first, optionally filtered by patient /
+        doctor / status / a search string (patient or test name).
+
+        A Doctor linked to one doctor only ever sees that doctor's
+        orders, whatever they ask for (the same rule as appointment
+        lists and prescriptions). Unknown patients / doctors give an
+        empty list, not an error — the caller asked for a filter,
+        not a record.
+        """
+        if role == "Doctor" and user_doctor_id is not None:
+            doctor_id = user_doctor_id.upper()
+        if doctor_id is not None:
+            doctor_id = str(doctor_id).strip().upper()
+        orders = self.lab.list_orders(
+            patient_id=patient_id, doctor_id=doctor_id, status=status)
+        if q:
+            needle = str(q).strip().lower()
+            if needle:
+                orders = [o for o in orders
+                          if needle in (o["patient_name"] or "").lower()
+                          or needle in (o["test_name"] or "").lower()]
+        return list(reversed(orders))
+
+    def collect_lab_order(self, order_id, collected_by="system",
+                          role="Admin"):
+        """Mark the sample collected (Ordered -> Sample Collected).
+        Admin and Receptionist (the lab desk) may collect; a Doctor
+        may not (PermissionError). Raises ValueError if the order
+        does not exist or is not waiting for collection. Returns the
+        updated order."""
+        if role not in ("Admin", "Receptionist"):
+            raise PermissionError(
+                f"Role {role} cannot collect lab samples.")
+        return self.lab.collect_order(order_id, collected_by)
+
+    def enter_lab_result(self, order_id, value, unit="", remarks="",
+                         result_by="system", role="Admin",
+                         user_doctor_id=None):
+        """Enter a result (Sample Collected -> Completed).
+
+        The value is kept as text; when it is numeric and the normal
+        range frozen into the order is numeric too, the result is
+        flagged Normal / High / Low. Roles: Admin may enter any
+        result; a Doctor only the results of orders under their OWN
+        linked doctor (a Doctor with no link may enter any result);
+        a Receptionist may not enter results at all
+        (PermissionError). Raises ValueError if the order does not
+        exist, is not waiting for a result, or the value is empty.
+        A Completed order cannot be edited again. Returns the
+        updated order.
+        """
+        order = self.lab.get_order(order_id)
+        if role == "Doctor":
+            if user_doctor_id is not None and order is not None \
+                    and user_doctor_id.upper() != order["doctor_id"]:
+                raise PermissionError(
+                    "Doctors can only enter results for their own"
+                    " lab orders.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot enter lab results.")
+        return self.lab.enter_result(order_id, value, unit, remarks,
+                                     result_by)
+
+    def cancel_lab_order(self, order_id, cancelled_by="system",
+                         role="Admin", user_doctor_id=None):
+        """Cancel a lab order (Ordered or Sample Collected ->
+        Cancelled). Roles: Admin may cancel any order; a Doctor only
+        orders under their OWN linked doctor (a Doctor with no link
+        may cancel any order); a Receptionist may not cancel at all
+        (PermissionError). A Completed order can never be cancelled.
+        Returns the updated order."""
+        order = self.lab.get_order(order_id)
+        if role == "Doctor":
+            if user_doctor_id is not None and order is not None \
+                    and user_doctor_id.upper() != order["doctor_id"]:
+                raise PermissionError(
+                    "Doctors can only cancel their own lab orders.")
+        elif role != "Admin":
+            raise PermissionError(
+                f"Role {role} cannot cancel lab orders.")
+        return self.lab.cancel_order(order_id, cancelled_by)
+
+    def lab_summary(self, start, end, doctor_id=None, department=None):
+        """Lab figures for a date range (YYYY-MM-DD, inclusive):
+        orders by their current status (ordered / collected /
+        completed / cancelled) and lab revenue — the prices of
+        Completed orders in the range. ``doctor_id`` / ``department``
+        narrow it the same way the appointment report does; a
+        Doctor user passes their own doctor_id (the server enforces
+        it)."""
+        start = str(start)
+        end = str(end)
+        if doctor_id:
+            doctor_id = str(doctor_id).strip().upper()
+        if department:
+            department = str(department).strip()
+        ordered = collected = completed = cancelled = 0
+        revenue = 0
+        for order in self.lab.list_orders():
+            if not (start <= order["date"] <= end):
+                continue
+            if doctor_id and order["doctor_id"] != doctor_id:
+                continue
+            if department:
+                doc = self.doctors_map.get(order["doctor_id"])
+                if doc is None or doc["spec"] != department:
+                    continue
+            if order["status"] == "Ordered":
+                ordered += 1
+            elif order["status"] == "Sample Collected":
+                collected += 1
+            elif order["status"] == "Completed":
+                completed += 1
+                revenue += order["price"]
+            elif order["status"] == "Cancelled":
+                cancelled += 1
+        return {"ordered": ordered, "collected": collected,
+                "completed": completed, "cancelled": cancelled,
+                "revenue": revenue}
 
     def add_note(self, pid, note_text):
         p = self.patients_map.get(pid)
@@ -1651,7 +1891,10 @@ class Hospital:
         (undated rows booked before Step 4 never sit in a dated
         view). Money comes from bills DATED in the period: revenue
         is Paid bills only, unpaid_total is what is still owed.
-        Rates are 0 when there are no appointments.
+        Rates are 0 when there are no appointments. Step 14: the
+        report also carries "lab" — lab orders in the same period
+        (ordered / collected / completed / cancelled) and lab
+        revenue (Completed orders' prices only).
         """
         if period not in ("daily", "weekly", "monthly"):
             raise ValueError(
@@ -1749,6 +1992,12 @@ class Hospital:
                 revenue += bill["total"]
             else:
                 unpaid_total += bill["total"]
+        # Step 14 (Laboratory): lab orders in the same period, with
+        # the same doctor / department filters — revenue is the
+        # prices of Completed orders only.
+        lab = self.lab_summary(start.isoformat(), end.isoformat(),
+                               doctor_id=doctor_id,
+                               department=department)
         # Appointments per day in the range (the bar chart).
         per_day = []
         day = start
@@ -1772,6 +2021,7 @@ class Hospital:
             "per_doctor": per_doctor,
             "per_department": per_department,
             "revenue": revenue, "unpaid_total": unpaid_total,
+            "lab": lab,
             "per_day": per_day,
             "cancelled_list": [a for a in rows
                                if a["status"] == "Cancelled"],
@@ -1806,6 +2056,15 @@ class Hospital:
                          f"{report['no_show_rate']}%"])
         writer.writerow(["Revenue (Paid bills, Rs)", report["revenue"]])
         writer.writerow(["Unpaid in period (Rs)", report["unpaid_total"]])
+        writer.writerow([])
+        writer.writerow(["Laboratory"])
+        lab = report.get("lab") or {}
+        writer.writerow(["Lab tests ordered", lab.get("ordered", 0)])
+        writer.writerow(["Samples collected", lab.get("collected", 0)])
+        writer.writerow(["Lab tests completed", lab.get("completed", 0)])
+        writer.writerow(["Lab tests cancelled", lab.get("cancelled", 0)])
+        writer.writerow(["Lab revenue (Completed, Rs)",
+                         lab.get("revenue", 0)])
         writer.writerow([])
         writer.writerow(["By status"])
         writer.writerow(["Status", "Count"])
@@ -3613,6 +3872,32 @@ def delete_patient_menu(hosp):
     print(f"  Patient {removed['name']} (#{pid}) deleted.")
 
 
+def _print_lab_order(order):
+    """Print one lab order (CLI view) — test, patient, doctor, date,
+    price, status, and the result with its Normal / High / Low flag
+    when one was entered."""
+    print(f"  --- Lab Order #{order['id']} | {order['date']} | {order['status']} ---")
+    print(f"  City Care Hospital")
+    print(f"  Patient: {order['patient_name']} (#{order['patient_id']})")
+    print(f"  Doctor: {order['doctor_name']} ({order['doctor_id']})"
+          + (f" | Appointment {order['apt_id']}" if order.get("apt_id") else ""))
+    print(f"  Test: {order['test_name']} ({order['category']})"
+          f" — Rs {order['price']}"
+          + (f" | Normal range: {order['normal_range']}"
+             if order.get("normal_range") else ""))
+    print(f"  Ordered: {order['ordered_at']} by {order.get('ordered_by') or '—'}")
+    if order.get("collected_at"):
+        print(f"  Sample collected: {order['collected_at']} by "
+              f"{order.get('collected_by') or '—'}")
+    if order["status"] == "Completed":
+        flag = f" [{order['flag']}]" if order.get("flag") else ""
+        print(f"  Result: {order['result_value']}"
+              + (f" {order['result_unit']}" if order.get("result_unit") else "")
+              + flag
+              + (f" — {order['result_remarks']}" if order.get("result_remarks") else ""))
+        print(f"  Result by {order.get('result_by') or '—'} on {order['result_at']}.")
+
+
 def _print_prescription(rx):
     """Print one prescription with its medicines (CLI view) — the
     same facts the web print page shows: hospital, patient, doctor,
@@ -3825,6 +4110,287 @@ def prescriptions_menu(hosp, role, user):
             _print_prescription(rx)
 
 
+def laboratory_menu(hosp, role, user):
+    """Laboratory (Step 14, menu 28): the test catalogue, ordering
+    tests for a patient, collecting samples, entering results,
+    cancelling orders, and viewing lab history.
+
+    The catalogue is Admin only. Ordering is Admin + Doctor (a
+    Doctor only for their own patients, under their own doctor);
+    collecting is Admin + Receptionist; entering a result is Admin
+    + the ORDERING Doctor; cancelling is Admin + the ordering
+    Doctor; viewing is every role — a Doctor linked to one doctor
+    only ever sees that doctor's orders.
+    """
+    while True:
+        print("\n  --- Laboratory ---")
+        print("  1. Lab test catalogue (view / manage)")
+        print("  2. Order lab tests for a patient")
+        print("  3. Collect a sample")
+        print("  4. Enter a result")
+        print("  5. Cancel a lab order")
+        print("  6. View a patient's lab history")
+        print("  7. View all lab orders")
+        print("  8. Back")
+        opt = input("  Choice: ").strip()
+        if opt == "8":
+            return
+        if opt not in ("1", "2", "3", "4", "5", "6", "7"):
+            print("  Pick 1-8.")
+            continue
+        if opt == "1":
+            tests = hosp.list_lab_tests()
+            if not tests:
+                print("  The lab catalogue is empty — Admin adds tests.")
+            for t in tests:
+                print(f"    #{t['id']} | {t['name']} ({t['category']})"
+                      f" | Rs {t['price']}"
+                      + (f" | Normal: {t['normal_range']}"
+                         if t["normal_range"] else "")
+                      + (f" | {t['notes']}" if t["notes"] else ""))
+            if role != "Admin":
+                continue
+            sub = input("  Manage catalogue? (add / edit / delete / no): "
+                        "").strip().lower()
+            if sub == "add":
+                name = input("  Test name: ").strip()
+                print("  Category (Blood / Urine / Imaging / Other): ",
+                      end="")
+                category = input("").strip() or "Other"
+                try:
+                    price = int(input("  Price (Rs): ").strip() or "0")
+                except ValueError:
+                    print("  Price must be a whole number of rupees.")
+                    continue
+                normal_range = input(
+                    "  Normal range (e.g. 70-110 mg/dL, blank if none): "
+                    "").strip()
+                notes = input("  Notes (optional): ").strip()
+                try:
+                    test = hosp.add_lab_test(
+                        name, category, price, normal_range, notes,
+                        role=role)
+                except (ValueError, PermissionError) as exc:
+                    print(f"  {exc}")
+                    continue
+                print(f"  Test #{test['id']} added: {test['name']} —"
+                      f" Rs {test['price']}.")
+            elif sub == "edit":
+                try:
+                    tid = int(input("  Test ID to edit: "))
+                except ValueError:
+                    print("  Test ID must be a number.")
+                    continue
+                test = hosp.get_lab_test(tid)
+                if test is None:
+                    print("  Lab test not found.")
+                    continue
+                print("  Blank keeps the current value.")
+                name = input(f"  Name [{test['name']}]: ").strip() or None
+                category = input(
+                    f"  Category [{test['category']}]: ").strip() or None
+                price_raw = input(
+                    f"  Price (Rs) [{test['price']}]: ").strip()
+                price = None
+                if price_raw:
+                    try:
+                        price = int(price_raw)
+                    except ValueError:
+                        print("  Price must be a whole number of rupees.")
+                        continue
+                normal_range = input(
+                    f"  Normal range [{test['normal_range']}]: "
+                    "").strip()
+                normal_range = normal_range if normal_range != "" else None
+                notes = input(
+                    f"  Notes [{test['notes']}]: ").strip()
+                notes = notes if notes != "" else None
+                try:
+                    updated = hosp.edit_lab_test(
+                        tid, name, category, price, normal_range, notes,
+                        role=role)
+                except (ValueError, PermissionError) as exc:
+                    print(f"  {exc}")
+                    continue
+                print(f"  Test #{tid} updated: {updated['name']} —"
+                      f" Rs {updated['price']}.")
+            elif sub == "delete":
+                try:
+                    tid = int(input("  Test ID to delete: "))
+                except ValueError:
+                    print("  Test ID must be a number.")
+                    continue
+                try:
+                    hosp.delete_lab_test(tid, role=role)
+                except (ValueError, PermissionError) as exc:
+                    print(f"  {exc}")
+                    continue
+                print(f"  Test #{tid} deleted.")
+        elif opt == "2":
+            if not can(role, "order_lab_test"):
+                print("  Only Admin and Doctors can order lab tests.")
+                continue
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            tests = hosp.list_lab_tests()
+            if not tests:
+                print("  The lab catalogue is empty — Admin adds tests.")
+                continue
+            for t in tests:
+                print(f"    #{t['id']} | {t['name']} ({t['category']})"
+                      f" | Rs {t['price']}")
+            raw_ids = input(
+                "  Test IDs to order (e.g. 1,3): ").strip()
+            try:
+                test_ids = [int(x) for x in
+                            raw_ids.replace(",", " ").split()]
+            except ValueError:
+                print("  Give test IDs like 1,3.")
+                continue
+            if not test_ids:
+                print("  No tests picked — nothing ordered.")
+                continue
+            doctor_id = user.get("doctor_id")
+            if role == "Doctor" and doctor_id:
+                print(f"  Ordering as {doctor_id} (your doctor).")
+            else:
+                doctor_id = input("  Doctor ID: ").strip().upper()
+            apt_id = input("  Appointment ID (optional, e.g. APT-0001): "
+                           "").strip() or None
+            try:
+                orders = hosp.order_lab_tests(
+                    pid, test_ids, doctor_id, apt_id=apt_id,
+                    ordered_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            total = sum(o["price"] for o in orders)
+            print(f"  {len(orders)} test(s) ordered for "
+                  f"{orders[0]['patient_name']} — Rs {total} total:")
+            for o in orders:
+                print(f"    Order #{o['id']}: {o['test_name']} —"
+                      f" Rs {o['price']} (Ordered)")
+        elif opt == "3":
+            if not can(role, "collect_lab_sample"):
+                print("  Only Admin and Receptionist collect samples.")
+                continue
+            try:
+                oid = int(input("  Lab order ID: "))
+            except ValueError:
+                print("  Order ID must be a number.")
+                continue
+            try:
+                order = hosp.collect_lab_order(
+                    oid, collected_by=user["username"], role=role)
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Order #{oid}: sample collected —"
+                  f" {order['test_name']} for {order['patient_name']}.")
+        elif opt == "4":
+            if not can(role, "enter_lab_result"):
+                print("  Only Admin and the ordering Doctor enter results.")
+                continue
+            try:
+                oid = int(input("  Lab order ID: "))
+            except ValueError:
+                print("  Order ID must be a number.")
+                continue
+            order = hosp.get_lab_order(oid)
+            if order is None:
+                print("  Lab order not found.")
+                continue
+            if order["status"] != "Sample Collected":
+                print(f"  Only a collected sample can take a result —"
+                      f" this one is {order['status']}.")
+                continue
+            _print_lab_order(order)
+            value = input("  Result value: ").strip()
+            unit = input("  Unit (optional, e.g. mg/dL): ").strip()
+            remarks = input("  Remarks (optional): ").strip()
+            try:
+                updated = hosp.enter_lab_result(
+                    oid, value, unit, remarks,
+                    result_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            flag = f" [{updated['flag']}]" if updated.get("flag") else ""
+            print(f"  Result saved — Order #{oid} is now Completed:"
+                  f" {updated['result_value']}"
+                  + (f" {updated['result_unit']}"
+                     if updated.get("result_unit") else "")
+                  + flag)
+        elif opt == "5":
+            if not can(role, "cancel_lab_order"):
+                print("  Only Admin and the ordering Doctor cancel orders.")
+                continue
+            try:
+                oid = int(input("  Lab order ID: "))
+            except ValueError:
+                print("  Order ID must be a number.")
+                continue
+            try:
+                order = hosp.cancel_lab_order(
+                    oid, cancelled_by=user["username"], role=role,
+                    user_doctor_id=user.get("doctor_id"))
+            except (ValueError, PermissionError) as exc:
+                print(f"  {exc}")
+                continue
+            print(f"  Order #{oid} cancelled: {order['test_name']} for"
+                  f" {order['patient_name']}.")
+        elif opt == "6":
+            try:
+                pid = int(input("  Patient ID: "))
+            except ValueError:
+                print("  Patient ID must be a number.")
+                continue
+            if pid not in hosp.patients_map:
+                print("  Patient not found.")
+                continue
+            rows = hosp.list_lab_orders(
+                patient_id=pid, role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if not rows:
+                print("  No lab orders for this patient.")
+                continue
+            for order in rows:
+                _print_lab_order(order)
+        elif opt == "7":
+            status = input(
+                "  Status filter (blank = all, e.g. Ordered / Completed): "
+                "").strip() or None
+            if status and status not in LAB_ORDER_STATUSES:
+                print("  Status must be one of: "
+                      + ", ".join(LAB_ORDER_STATUSES) + ".")
+                continue
+            rows = hosp.list_lab_orders(
+                status=status, role=role,
+                user_doctor_id=user.get("doctor_id"))
+            if not rows:
+                print("  No lab orders found.")
+                continue
+            for order in rows:
+                print(f"    #{order['id']} | {order['date']} | "
+                      f"{order['test_name']} | "
+                      f"{order['patient_name']} (#{order['patient_id']}) | "
+                      f"{order['doctor_name']} | Rs {order['price']} | "
+                      f"{order['status']}"
+                      + (f" | {order['result_value']}"
+                         + (f" {order['result_unit']}"
+                            if order.get("result_unit") else "")
+                         + (f" [{order['flag']}]" if order.get("flag") else "")
+                         if order["status"] == "Completed" else ""))
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -3869,6 +4435,7 @@ MENU = [
     ("25", "Notifications", "view"),  # Step 12: in-app notifications
     ("26", "Discharge Patient", "discharge_patient"),  # Step 13: discharge
     ("27", "Prescriptions", "view_prescriptions"),  # Step 13: prescriptions
+    ("28", "Laboratory", "view_lab"),  # Step 14: lab tests + orders
 ]
 
 
@@ -3961,6 +4528,8 @@ def main():
             discharge_patient_menu(hosp, role, user)
         elif choice == "27":
             prescriptions_menu(hosp, role, user)
+        elif choice == "28":
+            laboratory_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

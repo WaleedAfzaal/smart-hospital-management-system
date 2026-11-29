@@ -326,8 +326,10 @@ doctor also joins the shift rotation.
   users under Settings). Departments is a real view (specializations
   with doctor/appointment counts — departments come from doctor
   specializations, there is no separate Departments module yet).
-  OPD/IPD, Laboratory, Staff Management and Medical Records are
-  marked "Soon" and open an honest note instead of a dead page.
+  OPD/IPD, Staff Management and Medical Records are still marked
+  "Soon" and open an honest note instead of a dead page. Laboratory
+  is real since Step 14 (catalogue, orders, results — see the
+  "Laboratory Management — Step 14" section below).
   Settings is real (hospital info, theme, change password, users for
   Admin). Charts are inline SVG drawn in vanilla JS — no CDN, the
   page works offline.
@@ -696,6 +698,53 @@ doctor also joins the shift rotation.
   filters, Doctor report scoping, CSV rows matching the figures,
   PDF valid `%PDF-`…`%%EOF`, API auth + endpoints + exports +
   Doctor scoping). 378 tests total passing.
+
+## Laboratory Management — Step 14 (`laboratory.py` + `hospital.py` + `auth.py` + `server.py` + `web/` + `pdf_export.py`)
+
+- **Store:** `laboratory.py` (`LabStore`, same shape as
+  `discharge.py` — one persistent sqlite connection + lock,
+  in-memory when no db path): tables `lab_tests` (id, name,
+  category, price, normal_range, notes) and `lab_orders` (id,
+  patient_id, test_id, test_name, category, price, normal_range,
+  doctor_id, doctor_name, patient_name, apt_id, ordered_by,
+  ordered_at, date, status, collected_by/at, result_value/unit,
+  result_by/at, remarks, flag). The catalogue starts EMPTY on a
+  fresh install (same zero-data rule as doctors). Each order
+  freezes the test's price and normal range at order time.
+- **Flow:** Ordered → Sample Collected → Completed, or Cancelled
+  from Ordered / Sample Collected. A Completed order can never be
+  edited again; a Cancelled order takes no results. Results are
+  auto-flagged Normal / High / Low when the value is numeric and
+  the frozen range parses as "low–high" (any dash or the word
+  "to"); non-numeric values save with a blank flag. Delete a
+  catalogue test is refused while any order references it.
+- **Roles:** Admin manages the catalogue, orders for anyone,
+  collects samples and enters results. A Doctor orders and enters
+  results only for their own patients (an appointment under their
+  linked doctor, under that same doctor) — the same scoping rule
+  as prescriptions — and only sees their own doctor's orders; they
+  never collect a sample. A Receptionist collects samples and
+  views, but never orders or enters results. Unauthenticated API
+  calls get 401, disallowed roles 403, unknown patient/test/order
+  404, bad values 400.
+- **API:** `GET/POST /api/lab/tests`, `POST /api/lab/tests/<id>`,
+  `DELETE /api/lab/tests/<id>`, `POST/GET
+  /api/patients/<id>/lab-orders`, `GET /api/lab-orders`
+  (`?status=`, `?q=` patient/test name, `?doctor_id=`), `GET
+  /api/lab-orders/<id>`, `POST /api/lab-orders/<id>/collect`,
+  `/result`, `/cancel`. The patient detail payload also carries
+  `lab_orders`, and the analytics report carries a `lab` block
+  (ordered / collected / completed / cancelled + revenue from
+  Completed orders) that the CSV and PDF exports include too.
+- **Frontend:** the sidebar Laboratory entry is real (the "Soon"
+  badge is gone; OPD/IPD, Staff and Medical Records stay "Soon") —
+  catalogue with add / edit / delete, an order form, and all lab
+  orders with search + status filter. The patient card has a **Lab
+  Tests** section (orders with status, results and flags, who
+  ordered, when) plus an order form. Reports show lab counts +
+  lab revenue as stat cards. **CLI:** menu 28. Laboratory.
+- Tests: `tests/test_laboratory.py` (core + API — see the Step 14
+  count in `ideas.md`).
 
 ## Server (`server.py`)
 

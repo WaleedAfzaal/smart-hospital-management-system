@@ -141,6 +141,27 @@ item-by-item — a double dispense is refused). The patient detail
 discharge history, prescriptions and the unpaid-bills warning, and
 every serialized patient carries a ``discharged`` flag for the
 patient-list marker.
+
+Step 14 (Laboratory Management): ``GET /api/lab/tests`` lists the
+lab test catalogue (every role) and ``POST /api/lab/tests`` adds a
+test, ``POST /api/lab/tests/<id>`` edits one and ``DELETE
+/api/lab/tests/<id>`` removes one (Admin only; a test with orders
+cannot be deleted). ``POST /api/patients/<id>/lab-orders`` orders
+one or more tests for a patient (Admin any patient, Doctor only
+their own patients under their own doctor) and ``GET
+/api/patients/<id>/lab-orders`` lists them; ``GET
+/api/lab-orders`` lists all orders (``?status=``, ``?q=`` search by
+patient or test name, ``?doctor_id=``), ``GET
+/api/lab-orders/<id>`` returns one order, and ``POST
+/api/lab-orders/<id>/collect`` marks the sample collected
+(Admin/Receptionist), ``POST /api/lab-orders/<id>/result`` enters
+the result and finishes the order (Admin or the ordering Doctor —
+a numeric result is auto-flagged Normal / High / Low against the
+range frozen into the order), ``POST /api/lab-orders/<id>/cancel``
+cancels it (Admin or the ordering Doctor). The patient detail also
+carries ``lab_orders``, and the analytics report carries a "lab"
+block (ordered / collected / completed / cancelled + lab revenue
+from Completed orders) that the CSV and PDF exports include too.
 """
 
 import argparse
@@ -667,6 +688,79 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     return self._forbidden(self._user["role"])
                 return self._send_json({"ok": True, "prescription": rx})
 
+            # ---- Step 14: the lab test catalogue (every role may
+            # read it; only Admin changes it — see the POST/DELETE
+            # routes below).
+            if path == "/api/lab/tests":
+                category = query.get("category", [None])[0]
+                return self._send_json({
+                    "ok": True,
+                    "tests": hospital.list_lab_tests(category=category),
+                })
+
+            # ---- Step 14: lab orders for one patient. A Doctor
+            # linked to one doctor only ever sees that doctor's
+            # orders, whatever they ask for.
+            if path.startswith("/api/patients/") and path.endswith("/lab-orders"):
+                raw = path.removeprefix("/api/patients/").removesuffix("/lab-orders").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                status = query.get("status", [None])[0]
+                return self._send_json({
+                    "ok": True, "patient_id": pid,
+                    "lab_orders": hospital.list_lab_orders(
+                        patient_id=pid, status=status,
+                        role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id")),
+                })
+
+            # ---- Step 14: all lab orders (the Laboratory view).
+            # ?status=, ?q= (patient or test name), ?doctor_id=.
+            # A Doctor linked to one doctor only ever sees that
+            # doctor's orders, whatever they ask for.
+            if path == "/api/lab-orders":
+                return self._send_json({
+                    "ok": True,
+                    "lab_orders": hospital.list_lab_orders(
+                        status=query.get("status", [None])[0],
+                        doctor_id=query.get("doctor_id", [None])[0],
+                        q=query.get("q", [None])[0],
+                        role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id")),
+                })
+
+            # ---- Step 14: one lab order with its result and flag. A
+            # Doctor linked to one doctor may only read their own
+            # doctor's orders.
+            if path.startswith("/api/lab-orders/"):
+                raw = path.removeprefix("/api/lab-orders/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    oid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab order ID must be a number."}, 400)
+                order = hospital.get_lab_order(oid)
+                if order is None:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab order not found."}, 404)
+                doctor_filter = self._doctor_filter()
+                if doctor_filter is not None \
+                        and doctor_filter != order["doctor_id"]:
+                    return self._forbidden(self._user["role"])
+                return self._send_json({"ok": True, "lab_order": order})
+
             if path.startswith("/api/patients/"):
                 raw = path.removeprefix("/api/patients/").strip("/")
                 try:
@@ -681,13 +775,17 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         {"ok": False, "error": "Patient not found."}, 404)
                 # Step 13: the patient detail also carries the
                 # discharge status + history, their prescriptions
-                # and the unpaid-bills warning.
+                # and the unpaid-bills warning. Step 14: it also
+                # carries their lab orders.
                 status = hospital.patient_discharge_status(pid)
                 return self._send_json(
                     {"ok": True, "patient": _serialize_patient(found),
                      "discharge_status": status,
                      "discharge_history": hospital.discharge_history(pid),
                      "prescriptions": hospital.list_prescriptions(
+                         patient_id=pid, role=self._user["role"],
+                         user_doctor_id=self._user.get("doctor_id")),
+                     "lab_orders": hospital.list_lab_orders(
                          patient_id=pid, role=self._user["role"],
                          user_doctor_id=self._user.get("doctor_id")),
                      "unpaid_bills": status["unpaid_bills"],
@@ -1383,6 +1481,237 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "message": f"Prescription #{rx['id']} written for "
                                f"{rx['patient_name']} by {rx['doctor_name']}.",
                     "prescription": rx,
+                })
+
+            # ---- Step 14: add a lab test to the catalogue (Admin
+            # only). Body: {name, category?, price?, normal_range?,
+            # notes?}.
+            if path == "/api/lab/tests":
+                if not can(role, "manage_lab_tests"):
+                    return self._forbidden(role)
+                name = str(data.get("name", "")).strip()
+                if not name:
+                    return self._send_json(
+                        {"ok": False, "error": "Test name is required."}, 400)
+                price = _parse_int(data.get("price", 0))
+                if price is None:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Price must be a whole number of rupees."},
+                        400)
+                try:
+                    test = hospital.add_lab_test(
+                        name, data.get("category", "Other"), price,
+                        data.get("normal_range", ""), data.get("notes", ""),
+                        role=role)
+                except (ValueError, PermissionError) as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Lab test #{test['id']} added: "
+                               f"{test['name']} — Rs {test['price']}.",
+                    "test": test,
+                })
+
+            # ---- Step 14: edit a catalogue test (Admin only). Only
+            # the fields you send change; orders already made keep
+            # the price and range they were ordered with.
+            if path.startswith("/api/lab/tests/"):
+                if not can(role, "manage_lab_tests"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/lab/tests/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    tid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab test ID must be a number."}, 400)
+                price = data.get("price")
+                if price is not None:
+                    price = _parse_int(price)
+                    if price is None:
+                        return self._send_json(
+                            {"ok": False,
+                             "error": "Price must be a whole number of rupees."},
+                            400)
+                try:
+                    test = hospital.edit_lab_test(
+                        tid, data.get("name"), data.get("category"), price,
+                        data.get("normal_range"), data.get("notes"),
+                        role=role)
+                except (ValueError, PermissionError) as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Lab test #{tid} updated.",
+                    "test": test,
+                })
+
+            # ---- Step 14: order lab tests for a patient. Body:
+            # {test_ids: [1, 3], doctor_id, apt_id?} — one order per
+            # test. Admin any patient; a Doctor only their own
+            # patients under their own doctor (the fine rule lives in
+            # Hospital.order_lab_tests); a Receptionist gets 403.
+            if path.startswith("/api/patients/") and path.endswith("/lab-orders"):
+                if not can(role, "order_lab_test"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/patients/").removesuffix("/lab-orders").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                doctor_id = str(data.get("doctor_id", "")).strip().upper()
+                if not doctor_id:
+                    return self._send_json(
+                        {"ok": False, "error": "Doctor ID is required."}, 400)
+                test_ids = data.get("test_ids")
+                if not isinstance(test_ids, list) or not test_ids:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "At least one lab test is required."}, 400)
+                try:
+                    test_ids = [int(t) for t in test_ids]
+                except (TypeError, ValueError):
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Test IDs must be numbers."}, 400)
+                try:
+                    orders = hospital.order_lab_tests(
+                        pid, test_ids, doctor_id,
+                        apt_id=data.get("apt_id"),
+                        ordered_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                total = sum(o["price"] for o in orders)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"{len(orders)} lab test(s) ordered for "
+                               f"{orders[0]['patient_name']} — "
+                               f"Rs {total} total.",
+                    "lab_orders": orders,
+                })
+
+            # ---- Step 14: collect a sample (Ordered -> Sample
+            # Collected). Admin + Receptionist (the lab desk) only;
+            # a Doctor gets 403.
+            if path.startswith("/api/lab-orders/") and path.endswith("/collect"):
+                if not can(role, "collect_lab_sample"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/lab-orders/").removesuffix("/collect").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    oid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab order ID must be a number."}, 400)
+                try:
+                    order = hospital.collect_lab_order(
+                        oid, collected_by=self._user["username"], role=role)
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Sample collected for lab order #{oid} "
+                               f"({order['test_name']}).",
+                    "lab_order": order,
+                })
+
+            # ---- Step 14: enter a result (Sample Collected ->
+            # Completed). Body: {value, unit?, remarks?}. Admin or
+            # the ORDERING Doctor only (the fine rule lives in
+            # Hospital.enter_lab_result); a Receptionist gets 403.
+            # A numeric result is auto-flagged Normal / High / Low.
+            if path.startswith("/api/lab-orders/") and path.endswith("/result"):
+                if not can(role, "enter_lab_result"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/lab-orders/").removesuffix("/result").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    oid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab order ID must be a number."}, 400)
+                value = str(data.get("value", "")).strip()
+                if not value:
+                    return self._send_json(
+                        {"ok": False, "error": "Result value is required."}, 400)
+                try:
+                    order = hospital.enter_lab_result(
+                        oid, value, data.get("unit", ""),
+                        data.get("remarks", ""),
+                        result_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                flag = f" [{order['flag']}]" if order.get("flag") else ""
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Result saved for lab order #{oid}: "
+                               f"{order['result_value']}"
+                               + (f" {order['result_unit']}"
+                                  if order.get("result_unit") else "")
+                               + flag + ".",
+                    "lab_order": order,
+                })
+
+            # ---- Step 14: cancel a lab order (Ordered or Sample
+            # Collected -> Cancelled). Admin or the ordering Doctor
+            # only; a Completed order can never be cancelled.
+            if path.startswith("/api/lab-orders/") and path.endswith("/cancel"):
+                if not can(role, "cancel_lab_order"):
+                    return self._forbidden(role)
+                raw = path.removeprefix("/api/lab-orders/").removesuffix("/cancel").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    oid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab order ID must be a number."}, 400)
+                try:
+                    order = hospital.cancel_lab_order(
+                        oid, cancelled_by=self._user["username"], role=role,
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                except ValueError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Lab order #{oid} cancelled "
+                               f"({order['test_name']}).",
+                    "lab_order": order,
                 })
 
             # ---- Edit Patient (Step 5): POST /api/patients/<id> with
@@ -2107,6 +2436,29 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 {"ok": False, "error": "Please log in first."}, 401)
         self._user = user
         with state_lock:
+            # ---- Step 14: delete a lab test from the catalogue
+            # (Admin only; refused when any order references it).
+            if path.startswith("/api/lab/tests/"):
+                if not can(user["role"], "manage_lab_tests"):
+                    return self._forbidden(user["role"])
+                raw = path.removeprefix("/api/lab/tests/").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    tid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False, "error": "Lab test ID must be a number."}, 400)
+                try:
+                    hospital.delete_lab_test(tid, role=user["role"])
+                except (ValueError, PermissionError) as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 400)
+                return self._send_json({
+                    "ok": True,
+                    "message": f"Lab test #{tid} deleted.",
+                })
             if path.startswith("/api/patients/"):
                 if not can(user["role"], "delete_patient"):
                     return self._forbidden(user["role"])
