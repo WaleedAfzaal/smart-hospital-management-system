@@ -986,6 +986,76 @@ doctor also joins the shift rotation.
 - Tests: `tests/test_opd_display.py` (core + API — see the Step 19
   count in `ideas.md`).
 
+## QR Patient Card — Step 20 (`qr_code.py` + `hospital.py` + `database.py` + `server.py` + `web/`)
+
+- **QR encoder (`qr_code.py`):** a real QR Code encoder, pure
+  Python standard library — byte mode, error-correction level M,
+  automatic version selection (versions 1–10), Reed-Solomon
+  error correction, finder/timing/alignment patterns, format
+  information, and all 8 masks evaluated with the N1–N4 penalty
+  rules to pick the best one. `encode_qr(payload)` returns the
+  module matrix (list of rows of booleans, with quiet zone) plus
+  the version and size; `qr_svg(payload)` renders it as an SVG
+  string (black modules on white, run-merged). `patient_card_url`
+  builds `{origin}/patient/<id>` and `patient_card_html` renders
+  the printable card HTML. No external QR library, no CDN.
+- **Core (`hospital.py`):** patients carry three optional fields
+  — `blood_group` (one of A+ / A- / B+ / B- / AB+ / AB- / O+ /
+  O- or blank, checked by `validate_blood_group`), `emergency_contact_name`
+  and `emergency_contact_phone` (free text). `add_patient` /
+  `edit_patient` take them (edit: None = leave alone, "" =
+  clear; a bad blood group raises ValueError and changes
+  nothing). `patient_qr_card(pid, origin, role, user_doctor_id)`
+  returns the card dict + payload + QR SVG (ValueError for an
+  unknown patient, PermissionError for a Doctor asking for a
+  patient who is not theirs — the `_patient_has_care_with`
+  rule). `patient_qr_card_html` returns the printable file name
+  + HTML for the CLI.
+- **Persistence (`database.py`):** the three fields are columns
+  on the patients table; `_migrate` adds them to older
+  databases, and old rows load with blanks.
+- **API (`server.py`):** `GET /api/patients/<id>/qr-card`
+  returns the card data + payload + QR SVG, the payload built
+  from the request's own Host header. Same viewing rule as the
+  patient record (Admin/Receptionist any patient, a Doctor only
+  their own patients); 401 / 403 / 404 as usual. `GET
+  /patient/<id>` redirects (302) to `/#patient-<id>` — answered
+  in `do_GET` before the login gate; the redirect itself leaks
+  nothing (just a patient ID) and the record still needs a
+  login. POST `/api/patients` and POST `/api/patients/<id>`
+  accept the three new fields (a bad blood group is a 400), and
+  the booking inline registration (`new_patient`) does too.
+- **Print page (`web/patient-card.html`):** a standalone page —
+  inline CSS + JS, no dashboard code, no dependencies. It reads
+  `?id=`, fetches the card endpoint (login needed) and shows
+  hospital name, patient name + ID, age/gender, blood group,
+  emergency contact, a big QR code, the patient ID printed under
+  the QR, and a Print button (print CSS hides the button).
+- **Dashboard (`web/app.js`):** the Add Patient form, the edit
+  form and the booking inline form all carry the three fields;
+  the patient card shows blood group + emergency contact and
+  gains a **Print QR Card** button opening `patient-card.html`
+  in a new tab; the **Find Patient** view gains a **Scan / Enter
+  code** box (`parsePatientCode` reads a bare ID, a full
+  `/patient/<id>` URL, the QR payload or a `#patient-<id>`
+  hash — a barcode scanner types the payload followed by Enter,
+  which the form handles). On boot, `openPatientFromHash`
+  opens the record for a `#patient-<id>` hash after login; the
+  hash is carried through the login page (`loadMe` appends it
+  to the login redirect and stashes it in sessionStorage as a
+  fallback for the native-form login, whose server redirect
+  cannot carry a hash; `login.html` appends it to its own
+  redirect too).
+- **CLI:** menu 34 QR Patient Card (`qr_card_menu`): pick a
+  patient, see their card details + QR payload, and write a
+  printable card HTML file (`patient-card-<id>.html`) into the
+  current directory (QR embedded as inline SVG, no external
+  files).
+- Tests: `tests/test_qr_card.py` (encoder structure + a decoder
+  round-trip that proves the encoded matrix reads back to the
+  exact payload, core + API — see the Step 20 count in
+  `ideas.md`).
+
 ## Server (`server.py`)
 
 - Python stdlib only: `ThreadingHTTPServer` + `SimpleHTTPRequestHandler`.

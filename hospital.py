@@ -128,6 +128,22 @@ and enters any result; a Doctor only orders/enters results for their
 OWN patients (and only their own orders); a Receptionist collects
 samples and views — never orders or enters results. Lab counts and
 lab revenue (Completed orders' prices) feed the Reports & Analytics.
+
+Step 20 (QR Patient Card): every patient gets a printable card —
+hospital name, patient name + ID, age/gender, blood group,
+emergency contact, and a QR code. The QR payload is
+``{origin}/patient/<id>`` and carries NO medical data — only the
+patient ID and the server address. Patients carry three optional
+fields: ``blood_group`` (one of A+, A-, B+, B-, AB+, AB-, O+, O-
+or blank, checked by ``validate_blood_group``), ``emergency_contact_name``
+and ``emergency_contact_phone`` (free text); old patients load with
+blanks. ``patient_qr_card`` returns the card dict + payload + QR
+SVG (the QR itself is encoded by ``qr_code.py`` — a real encoder,
+byte mode, EC level M, versions 1-10, Reed-Solomon error
+correction); a Doctor asking for a patient who is not theirs gets
+a PermissionError. The CLI menu 34 writes a printable card HTML
+file (``patient-card-<id>.html``) with the QR embedded as inline
+SVG.
 """
 
 import csv
@@ -148,6 +164,8 @@ from laboratory import LAB_CATEGORIES, LAB_ORDER_STATUSES, LabStore
 from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES, OPDIPDStore
 from notifications import Notifications
 from pdf_export import report_pdf
+from qr_code import (DEFAULT_ORIGIN, encode_qr, patient_card_html,
+                     patient_card_url)
 from staff import STAFF_ROLES, STAFF_SHIFTS, STAFF_STATUSES, StaffStore
 from medical_records import RECORD_TYPES, MedicalRecordStore
 from status_history import StatusHistory
@@ -201,6 +219,28 @@ def validate_gender(gender):
     if gender not in GENDERS:
         raise ValueError("Gender must be Male, Female or Other.")
     return gender
+
+
+# Step 20 (QR Patient Card): the blood groups a patient card can
+# carry. Empty means "not given".
+BLOOD_GROUPS = ("A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-")
+
+
+def validate_blood_group(blood_group):
+    """Clean a blood-group value, or raise ValueError.
+
+    Empty/None means "not given" and comes back as "". Otherwise it
+    must be one of A+, A-, B+, B-, AB+, AB-, O+, O- (any case —
+    "o+" becomes "O+").
+    """
+    if blood_group in (None, ""):
+        return ""
+    blood_group = str(blood_group).strip().upper()
+    if blood_group not in BLOOD_GROUPS:
+        raise ValueError(
+            "Blood group must be one of A+, A-, B+, B-, AB+, AB-,"
+            " O+, O-.")
+    return blood_group
 
 
 def validate_patient_details(name, age, problem):
@@ -344,7 +384,14 @@ def _public_patient(pat):
             # patients registered before Step 8).
             "father_name": pat.get("father_name") or "",
             "phone": pat.get("phone") or "",
-            "gender": pat.get("gender") or ""}
+            "gender": pat.get("gender") or "",
+            # Step 20: Blood Group + emergency contact ("" for
+            # patients registered before Step 20).
+            "blood_group": pat.get("blood_group") or "",
+            "emergency_contact_name":
+                pat.get("emergency_contact_name") or "",
+            "emergency_contact_phone":
+                pat.get("emergency_contact_phone") or ""}
 
 
 class Node:
@@ -658,24 +705,38 @@ class Hospital:
         self.save()
 
     def add_patient(self, pid, name, age, problem, father_name=None,
-                    phone=None, gender=None, save_undo=True):
+                    phone=None, gender=None, blood_group=None,
+                    emergency_contact_name=None,
+                    emergency_contact_phone=None, save_undo=True):
         """Register a patient.
 
         Step 8: Father Name, Phone and Gender are optional (empty when
         not given). A bad phone or gender raises ValueError; a
         duplicate ID just prints and adds nothing (as before — the
         test for duplicate IDs relies on it).
+
+        Step 20: Blood Group (one of A+, A-, B+, B-, AB+, AB-, O+,
+        O-) and an emergency contact name + phone are optional too.
+        A bad blood group raises ValueError; the emergency phone is
+        free text (any phone, or a name — it is just who to call).
         """
         if pid in self.patients_map:
             return print("  ID already exists.")
         phone = validate_phone(phone)
         gender = validate_gender(gender)
+        blood_group = validate_blood_group(blood_group)
+        emergency_contact_name = str(emergency_contact_name or "").strip()
+        emergency_contact_phone = str(
+            emergency_contact_phone or "").strip()
         # Step 3: remember the registration date for the daily report.
         pat = {"id": pid, "name": name, "age": age, "problem": problem,
                "visits": 0, "notes": LinkedList(),
                "registered": datetime.date.today().isoformat(),
                "father_name": (father_name or "").strip(),
-               "phone": phone, "gender": gender}
+               "phone": phone, "gender": gender,
+               "blood_group": blood_group,
+               "emergency_contact_name": emergency_contact_name,
+               "emergency_contact_phone": emergency_contact_phone}
         self.patients_map[pid] = pat
         self.patients_list.append(pat)
         if save_undo:
@@ -736,7 +797,9 @@ class Hospital:
         return out
 
     def edit_patient(self, pid, name=None, age=None, problem=None,
-                     father_name=None, phone=None, gender=None):
+                     father_name=None, phone=None, gender=None,
+                     blood_group=None, emergency_contact_name=None,
+                     emergency_contact_phone=None):
         """Change a patient's name, age and/or problem. The ID never changes.
 
         Only the fields you pass are changed. Raises ValueError if the
@@ -749,6 +812,11 @@ class Hospital:
         Step 8: Father Name, Phone and Gender can be changed the same
         way (pass "" to clear one, None to leave it alone). A bad
         phone or gender raises ValueError and nothing changes.
+
+        Step 20: Blood Group and the emergency contact name + phone
+        work the same way ("" clears one, None leaves it alone). A
+        bad blood group raises ValueError and nothing changes; the
+        emergency phone is free text.
         """
         pat = self.patients_map.get(pid)
         if pat is None:
@@ -772,6 +840,14 @@ class Hospital:
             phone = validate_phone(phone)
         if gender is not None:
             gender = validate_gender(gender)
+        if blood_group is not None:
+            blood_group = validate_blood_group(blood_group)
+        if emergency_contact_name is not None:
+            emergency_contact_name = str(
+                emergency_contact_name).strip()
+        if emergency_contact_phone is not None:
+            emergency_contact_phone = str(
+                emergency_contact_phone).strip()
         if name is not None and name != pat["name"]:
             # The name rides on the queued appointment rows too — keep
             # them in sync (heap order is untouched: priority/seq never
@@ -791,6 +867,12 @@ class Hospital:
             pat["phone"] = phone
         if gender is not None:
             pat["gender"] = gender
+        if blood_group is not None:
+            pat["blood_group"] = blood_group
+        if emergency_contact_name is not None:
+            pat["emergency_contact_name"] = emergency_contact_name
+        if emergency_contact_phone is not None:
+            pat["emergency_contact_phone"] = emergency_contact_phone
         self._persist()
         return _public_patient(pat)
 
@@ -828,6 +910,56 @@ class Hospital:
                 "notes_removed": notes_count,
                 "appointments_removed": removed_tokens,
                 "beds_freed": freed_beds}
+
+    # ------------------------------------------------ Step 20: QR patient card
+    def patient_qr_card(self, pid, origin=DEFAULT_ORIGIN, role="Admin",
+                        user_doctor_id=None):
+        """The printable QR card for a patient: the card details
+        (name, ID, age, gender, blood group, emergency contact), the
+        QR payload URL and the QR code itself as an SVG string.
+
+        The payload is ``{origin}/patient/<id>`` — it carries NO
+        medical data, only the patient ID and the server address, so
+        scanning it just opens that patient's record (after login).
+        Raises ValueError for an unknown patient, and
+        PermissionError when a Doctor linked to one doctor asks for
+        a patient who has had no care under that doctor (the same
+        "own patient" rule as Medical Records).
+        """
+        pat = self.patients_map.get(pid)
+        if pat is None:
+            raise ValueError("Patient not found.")
+        if role == "Doctor" and user_doctor_id is not None and not \
+                self._patient_has_care_with(pid, user_doctor_id):
+            raise PermissionError(
+                "Doctors can only view their own patients' QR cards.")
+        public = _public_patient(pat)
+        payload = patient_card_url(origin, pid)
+        card = {
+            "id": public["id"],
+            "name": public["name"],
+            "age": public["age"],
+            "gender": public["gender"],
+            "blood_group": public["blood_group"],
+            "emergency_contact_name":
+                public["emergency_contact_name"],
+            "emergency_contact_phone":
+                public["emergency_contact_phone"],
+            "payload": payload,
+        }
+        return {"card": card, "payload": payload,
+                "qr_svg": encode_qr(payload).svg()}
+
+    def patient_qr_card_html(self, pid, origin=DEFAULT_ORIGIN,
+                             role="Admin", user_doctor_id=None):
+        """The same card as a standalone printable HTML page (inline
+        CSS + the QR as inline SVG — no external files), for the
+        CLI's card file. Returns (filename, html)."""
+        result = self.patient_qr_card(
+            pid, origin=origin, role=role,
+            user_doctor_id=user_doctor_id)
+        return (f"patient-card-{pid}.html",
+                patient_card_html(result["card"], result["qr_svg"]))
 
     # ------------------------------------------------ Step 13: discharge + prescriptions
     def patient_bed(self, pid):
@@ -4947,7 +5079,8 @@ def book_appointment_menu(hosp):
 
 def add_patient_menu(hosp):
     """Add Patient (menu 1, Step 8): ID + name + age + problem, plus
-    the optional Father Name, Phone and Gender."""
+    the optional Father Name, Phone and Gender. Step 20: Blood Group
+    and an emergency contact name + phone are optional too."""
     try:
         pid = int(input("ID: "))
     except ValueError:
@@ -4961,14 +5094,24 @@ def add_patient_menu(hosp):
     father_name = input("Father Name (optional): ").strip()
     phone = input("Phone (optional): ").strip()
     gender = input("Gender (Male/Female/Other, optional): ").strip()
+    blood_group = input(
+        "Blood Group (A+/A-/B+/B-/AB+/AB-/O+/O-, optional): ").strip()
+    emergency_contact_name = input(
+        "Emergency Contact Name (optional): ").strip()
+    emergency_contact_phone = input(
+        "Emergency Contact Phone (optional): ").strip()
     try:
         name, age, problem = validate_patient_details(name, age, problem)
         phone = validate_phone(phone)
         gender = validate_gender(gender)
+        blood_group = validate_blood_group(blood_group)
     except ValueError as exc:
         return print(f"  {exc}")
     hosp.add_patient(pid, name, age, problem, father_name=father_name,
-                     phone=phone, gender=gender)
+                     phone=phone, gender=gender,
+                     blood_group=blood_group,
+                     emergency_contact_name=emergency_contact_name,
+                     emergency_contact_phone=emergency_contact_phone)
 
 
 def find_patient_menu(hosp):
@@ -5013,6 +5156,9 @@ def edit_patient_menu(hosp):
     father_name = input(f"  New father name [{pat.get('father_name') or ''}]: ").strip() or None
     phone = input(f"  New phone [{pat.get('phone') or ''}]: ").strip() or None
     gender = input(f"  New gender [{pat.get('gender') or ''}]: ").strip() or None
+    blood_group = input(f"  New blood group [{pat.get('blood_group') or ''}]: ").strip() or None
+    emergency_contact_name = input(f"  New emergency contact name [{pat.get('emergency_contact_name') or ''}]: ").strip() or None
+    emergency_contact_phone = input(f"  New emergency contact phone [{pat.get('emergency_contact_phone') or ''}]: ").strip() or None
     age = None
     if age_raw:
         try:
@@ -5022,12 +5168,16 @@ def edit_patient_menu(hosp):
     try:
         updated = hosp.edit_patient(pid, name=name, age=age, problem=problem,
                                     father_name=father_name, phone=phone,
-                                    gender=gender)
+                                    gender=gender,
+                                    blood_group=blood_group,
+                                    emergency_contact_name=emergency_contact_name,
+                                    emergency_contact_phone=emergency_contact_phone)
     except ValueError as exc:
         return print(f"  {exc}")
     print(f"  Updated: ID {updated['id']} | {updated['name']} | "
           f"Age {updated['age']} | {updated['problem']}"
-          + (f" | Phone {updated['phone']}" if updated.get("phone") else ""))
+          + (f" | Phone {updated['phone']}" if updated.get("phone") else "")
+          + (f" | Blood Group {updated['blood_group']}" if updated.get("blood_group") else ""))
 
 
 def delete_patient_menu(hosp):
@@ -6478,6 +6628,51 @@ def opd_display_menu(hosp, role, user):
             continue
 
 
+def qr_card_menu(hosp, role, user):
+    """QR Patient Card (Step 20, menu 34): show a patient's card
+    details + QR payload, and write a printable card HTML file
+    (patient-card-<id>.html) into the current directory — open it
+    in a browser and print it. The file is standalone (inline CSS
+    + the QR as inline SVG, no external files). The QR payload is
+    just the patient link — no medical data — so every role may
+    open a card (a Doctor only their own patients, like Medical
+    Records).
+    """
+    try:
+        pid = int(input("  Patient ID: "))
+    except ValueError:
+        return print("  Patient ID must be a number.")
+    try:
+        result = hosp.patient_qr_card(
+            pid, role=role, user_doctor_id=user.get("doctor_id"))
+    except (ValueError, PermissionError) as exc:
+        return print(f"  {exc}")
+    card = result["card"]
+    print(f"  --- Patient Card #{card['id']} ---")
+    print(f"  Name: {card['name']}")
+    print(f"  Age: {card['age']} | Gender: {card['gender'] or '—'}")
+    print(f"  Blood Group: {card['blood_group'] or '—'}")
+    print(f"  Emergency Contact: {card['emergency_contact_name'] or '—'}"
+          + (f" ({card['emergency_contact_phone']})"
+             if card['emergency_contact_phone'] else ""))
+    print(f"  QR payload: {result['payload']}")
+    print("  (Scan the code to open this patient's record.)")
+    save = input("  Write the printable card file? (y/n): ").strip().lower()
+    if save not in ("y", "yes"):
+        return
+    try:
+        filename, html_text = hosp.patient_qr_card_html(
+            pid, role=role, user_doctor_id=user.get("doctor_id"))
+        with open(filename, "w", encoding="utf-8") as handle:
+            handle.write(html_text)
+    except (ValueError, PermissionError) as exc:
+        return print(f"  {exc}")
+    except OSError as exc:
+        return print(f"  Could not write the file: {exc}")
+    print(f"  Card written to {filename} — open it in a browser"
+          " and print it.")
+
+
 def change_password_prompt(auth, user):
     """Let the logged-in user change their own password."""
     current = getpass.getpass("  Current password: ")
@@ -6528,6 +6723,7 @@ MENU = [
     ("31", "Medical Records", "view_medical_records"),  # Step 17: patient history + clinical entries
     ("32", "Wards", "view_wards"),  # Step 18: wards with their beds
     ("33", "OPD Display", "view_opd_display"),  # Step 19: live queue + call next/again/complete
+    ("34", "QR Patient Card", "view"),  # Step 20: printable card + QR code
 ]
 
 
@@ -6632,6 +6828,8 @@ def main():
             wards_menu(hosp, role, user)
         elif choice == "33":
             opd_display_menu(hosp, role, user)
+        elif choice == "34":
+            qr_card_menu(hosp, role, user)
 
 
 if __name__ == "__main__":

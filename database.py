@@ -51,6 +51,10 @@ Design notes
   General). The Appointment ID counter lives in ``meta`` as
   ``apt_counter`` — the next number to hand out — so an ID is never
   reused after a restart.
+* Step 20 (QR Patient Card): patients carry ``blood_group`` /
+  ``emergency_contact_name`` / ``emergency_contact_phone``. Older
+  files get the columns added; old rows load with the new fields
+  empty (shown as "—" on the card).
 """
 
 import os
@@ -73,7 +77,10 @@ CREATE TABLE IF NOT EXISTS patients(
     registered TEXT,
     father_name TEXT,
     phone TEXT,
-    gender TEXT
+    gender TEXT,
+    blood_group TEXT,
+    emergency_contact_name TEXT,
+    emergency_contact_phone TEXT
 );
 CREATE TABLE IF NOT EXISTS patient_notes(
     patient_id INTEGER NOT NULL,
@@ -163,17 +170,19 @@ class Database:
 
     @staticmethod
     def _migrate(conn):
-        """Add Step 3 / Step 4 / Step 6 / Step 8 columns to databases
-        created earlier.
+        """Add Step 3 / Step 4 / Step 6 / Step 8 / Step 20 columns to
+        databases created earlier.
 
         ``CREATE TABLE IF NOT EXISTS`` never touches an existing table,
         so an older hospital.db would otherwise miss ``registered`` /
         ``date`` / ``appt_date`` / ``appt_time`` / ``status`` /
         ``father_name`` / ``phone`` / ``gender`` / ``apt_id`` /
-        ``appt_type`` / ``reason`` / ``notes`` and the INSERTs below
-        would fail. Old rows keep NULL (date unknown / no date/time
-        set / status Pending / no father name, phone, gender or
-        appointment details) — the daily report simply never counts
+        ``appt_type`` / ``reason`` / ``notes`` / ``blood_group`` /
+        ``emergency_contact_name`` / ``emergency_contact_phone`` and
+        the INSERTs below would fail. Old rows keep NULL (date
+        unknown / no date/time set / status Pending / no father name,
+        phone, gender or appointment details / no blood group or
+        emergency contact) — the daily report simply never counts
         them, the schedule view skips appointments with no scheduled
         date, and old appointments load as Pending with no APT ID.
         """
@@ -181,6 +190,9 @@ class Database:
                              ("patients", "father_name"),
                              ("patients", "phone"),
                              ("patients", "gender"),
+                             ("patients", "blood_group"),
+                             ("patients", "emergency_contact_name"),
+                             ("patients", "emergency_contact_phone"),
                              ("appointments", "date"),
                              ("appointments", "appt_date"),
                              ("appointments", "appt_time"),
@@ -211,13 +223,18 @@ class Database:
             for pos, pat in enumerate(hospital.patients_list):
                 conn.execute(
                     "INSERT INTO patients(id, name, age, problem, visits,"
-                    " position, registered, father_name, phone, gender)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " position, registered, father_name, phone, gender,"
+                    " blood_group, emergency_contact_name,"
+                    " emergency_contact_phone)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (pat["id"], pat["name"], pat["age"], pat["problem"],
                      pat["visits"], pos, pat.get("registered"),
                      pat.get("father_name") or None,
                      pat.get("phone") or None,
-                     pat.get("gender") or None),
+                     pat.get("gender") or None,
+                     pat.get("blood_group") or None,
+                     pat.get("emergency_contact_name") or None,
+                     pat.get("emergency_contact_phone") or None),
                 )
                 for npos, note in enumerate(_notes_of(pat)):
                     conn.execute(
@@ -316,9 +333,11 @@ class Database:
 
             # ---- patients (+ notes), in original insertion order
             hospital.patients_map, hospital.patients_list = {}, []
-            for pid, name, age, problem, visits, registered, father_name, phone, gender in conn.execute(
+            for pid, name, age, problem, visits, registered, father_name, phone, gender, blood_group, emergency_contact_name, emergency_contact_phone in conn.execute(
                 "SELECT id, name, age, problem, visits, registered,"
-                " father_name, phone, gender FROM patients"
+                " father_name, phone, gender, blood_group,"
+                " emergency_contact_name, emergency_contact_phone"
+                " FROM patients"
                 " ORDER BY position"
             ):
                 notes = LinkedList()
@@ -332,7 +351,12 @@ class Database:
                        "problem": problem, "visits": visits, "notes": notes,
                        "registered": registered,
                        "father_name": father_name or "",
-                       "phone": phone or "", "gender": gender or ""}
+                       "phone": phone or "", "gender": gender or "",
+                       "blood_group": blood_group or "",
+                       "emergency_contact_name":
+                           emergency_contact_name or "",
+                       "emergency_contact_phone":
+                           emergency_contact_phone or ""}
                 hospital.patients_map[pid] = pat
                 hospital.patients_list.append(pat)
 

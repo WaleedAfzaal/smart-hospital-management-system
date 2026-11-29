@@ -265,6 +265,23 @@ a standalone page that refreshes itself every 5 seconds from
 the public endpoint, with an optional sound toggle (off by
 default) that announces a new token in Roman Urdu words through
 the browser's own voice.
+
+Step 20 (QR Patient Card): every patient gets a printable card —
+hospital name, patient name + ID, age/gender, blood group and
+emergency contact, plus a QR code. The QR payload is
+``{origin}/patient/<id>`` (built from the request's own Host
+header) and carries NO medical data — just the patient ID and the
+server address. ``GET /patient/<id>`` redirects (302) to
+``/#patient-<id>`` and the dashboard opens that patient's record
+after login (the hash is read on load; login.html carries it
+through the login). ``GET /api/patients/<id>/qr-card`` returns the
+card data + the payload + the QR code as an SVG string (same
+viewing rule as the patient record: Admin and Receptionist any
+patient, a Doctor only their own patients). The card's print view
+is the standalone page ``web/patient-card.html?id=<id>``. The QR
+encoder itself is ``qr_code.py`` — a real encoder (byte mode, EC
+level M, versions 1-10, Reed-Solomon error correction), pure
+standard library, no external QR library.
 """
 
 import argparse
@@ -282,8 +299,9 @@ from typing import Any, Dict, List, Optional
 from auth import AuthStore, can
 from hospital import (APPOINTMENT_TYPES, BOOKING_STATUSES, DEFAULT_DB_PATH,
                       Hospital, PriorityQueue, binary_search, bubble_sort,
-                      validate_appt_datetime, validate_gender,
-                      validate_patient_details, validate_phone)
+                      validate_appt_datetime, validate_blood_group,
+                      validate_gender, validate_patient_details,
+                      validate_phone)
 from medical_records import RECORD_TYPES
 from notifications import NOTIFICATION_TYPES
 from opd_ipd import IPD_ADMISSION_STATUSES, OPD_VISIT_STATUSES
@@ -409,6 +427,12 @@ def _serialize_patient(patient: Dict[str, Any]) -> Dict[str, Any]:
         "father_name": patient.get("father_name") or "",
         "phone": patient.get("phone") or "",
         "gender": patient.get("gender") or "",
+        # Step 20: Blood Group + emergency contact ("" when not given).
+        "blood_group": patient.get("blood_group") or "",
+        "emergency_contact_name":
+            patient.get("emergency_contact_name") or "",
+        "emergency_contact_phone":
+            patient.get("emergency_contact_phone") or "",
         # Step 13: currently discharged (latest event is a discharge
         # and no bed is occupied) — the patient-list marker.
         "discharged": hospital.patient_discharge_status(
@@ -683,6 +707,24 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     {"ok": False, "error": "Please log in first."}, 401)
             self._user = user
             return self._api_get(path, query)
+
+        # Step 20: a QR card scan lands here — /patient/<id> sends
+        # the browser to the dashboard with #patient-<id>, and the
+        # dashboard opens that patient's record AFTER login (the
+        # hash is read on load; login.html carries it through the
+        # login). Public: the redirect itself leaks nothing (just a
+        # patient ID), and the record still needs a login. A
+        # non-numeric id is a 404.
+        if path.startswith("/patient/"):
+            raw = path.removeprefix("/patient/").strip("/")
+            if not raw or "/" in raw or not raw.isdigit():
+                return self._send_json(
+                    {"ok": False, "error": "Patient ID must be a number."},
+                    404)
+            self.send_response(302)
+            self.send_header("Location", f"/#patient-{int(raw)}")
+            self.end_headers()
+            return
 
         # Static pages: the dashboard itself needs a login — without
         # one, serve the login page instead. (CSS/JS/favicon stay
@@ -1176,6 +1218,47 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                     "medical_records": hospital.list_medical_records(
                         patient_id=pid, role=self._user["role"],
                         user_doctor_id=self._user.get("doctor_id")),
+                })
+
+            # ---- Step 20: one patient's QR card (name, ID, age,
+            # gender, blood group, emergency contact) + the QR
+            # payload URL + the QR code as an SVG string. The
+            # payload is built from the request's own Host header,
+            # so the URL matches how the server was reached. Same
+            # viewing rule as the patient record: Admin and
+            # Receptionist any patient; a Doctor only their own
+            # patients (the "own patient" rule from Medical Records).
+            if path.startswith("/api/patients/") \
+                    and path.endswith("/qr-card"):
+                raw = path.removeprefix("/api/patients/").removesuffix(
+                    "/qr-card").strip("/")
+                if not raw or "/" in raw:
+                    return self._send_json(
+                        {"ok": False, "error": "Unknown endpoint."}, 404)
+                try:
+                    pid = int(raw)
+                except ValueError:
+                    return self._send_json(
+                        {"ok": False,
+                         "error": "Patient ID must be a number."}, 400)
+                if pid not in hospital.patients_map:
+                    return self._send_json(
+                        {"ok": False, "error": "Patient not found."}, 404)
+                host = (self.headers.get("Host") or "").strip() \
+                    or "127.0.0.1:8000"
+                origin = f"http://{host}"
+                try:
+                    result = hospital.patient_qr_card(
+                        pid, origin=origin, role=self._user["role"],
+                        user_doctor_id=self._user.get("doctor_id"))
+                except PermissionError as exc:
+                    return self._send_json(
+                        {"ok": False, "error": str(exc)}, 403)
+                return self._send_json({
+                    "ok": True, "patient_id": pid,
+                    "card": result["card"],
+                    "payload": result["payload"],
+                    "qr_svg": result["qr_svg"],
                 })
 
             if path.startswith("/api/patients/"):
@@ -1782,10 +1865,19 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         {"ok": False, "error": "Name and Problem are required."}, 400)
                 # Step 8: Father Name, Phone and Gender are optional —
                 # a bad phone or gender is a 400 with a plain message.
+                # Step 20: Blood Group and an emergency contact name +
+                # phone are optional the same way (a bad blood group
+                # is a 400; the emergency phone is free text).
                 father_name = str(data.get("father_name", "") or "").strip()
+                emergency_contact_name = str(
+                    data.get("emergency_contact_name", "") or "").strip()
+                emergency_contact_phone = str(
+                    data.get("emergency_contact_phone", "") or "").strip()
                 try:
                     phone = validate_phone(data.get("phone", ""))
                     gender = validate_gender(data.get("gender", ""))
+                    blood_group = validate_blood_group(
+                        data.get("blood_group", ""))
                 except ValueError as exc:
                     return self._send_json(
                         {"ok": False, "error": str(exc)}, 400)
@@ -1794,7 +1886,10 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         {"ok": False, "error": "ID already exists."}, 400)
                 hospital.add_patient(pid, name, age, problem,
                                      father_name=father_name, phone=phone,
-                                     gender=gender)
+                                     gender=gender,
+                                     blood_group=blood_group,
+                                     emergency_contact_name=emergency_contact_name,
+                                     emergency_contact_phone=emergency_contact_phone)
                 if pid not in hospital.patients_map:
                     return self._send_json(
                         {"ok": False, "error": "Could not add patient."}, 400)
@@ -2772,6 +2867,8 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
             # change, the ID never changes. Admin + Receptionist only.
             # Step 8: father_name, phone and gender can be changed the
             # same way ("" clears one, missing leaves it alone).
+            # Step 20: blood_group and the emergency contact name +
+            # phone work the same way.
             if path.startswith("/api/patients/"):
                 if not can(role, "edit_patient"):
                     return self._forbidden(role)
@@ -2808,20 +2905,35 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                 father_name = data.get("father_name")
                 phone = data.get("phone")
                 gender = data.get("gender")
+                blood_group = data.get("blood_group")
+                emergency_contact_name = data.get("emergency_contact_name")
+                emergency_contact_phone = data.get(
+                    "emergency_contact_phone")
                 if father_name is not None:
                     father_name = str(father_name).strip()
+                if emergency_contact_name is not None:
+                    emergency_contact_name = str(
+                        emergency_contact_name).strip()
+                if emergency_contact_phone is not None:
+                    emergency_contact_phone = str(
+                        emergency_contact_phone).strip()
                 try:
                     if phone is not None:
                         phone = validate_phone(phone)
                     if gender is not None:
                         gender = validate_gender(gender)
+                    if blood_group is not None:
+                        blood_group = validate_blood_group(blood_group)
                 except ValueError as exc:
                     return self._send_json(
                         {"ok": False, "error": str(exc)}, 400)
                 try:
                     updated = hospital.edit_patient(
                         pid, name=name, age=age, problem=problem,
-                        father_name=father_name, phone=phone, gender=gender)
+                        father_name=father_name, phone=phone, gender=gender,
+                        blood_group=blood_group,
+                        emergency_contact_name=emergency_contact_name,
+                        emergency_contact_phone=emergency_contact_phone)
                 except ValueError as exc:
                     return self._send_json(
                         {"ok": False, "error": str(exc)}, 400)
@@ -3025,6 +3137,8 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                             new_patient.get("phone", ""))
                         np_gender = validate_gender(
                             new_patient.get("gender", ""))
+                        np_blood = validate_blood_group(
+                            new_patient.get("blood_group", ""))
                     except ValueError as exc:
                         return self._send_json(
                             {"ok": False, "error": str(exc)}, 400)
@@ -3043,6 +3157,12 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         pid = hospital.next_patient_id()
                     np_father = str(
                         new_patient.get("father_name", "") or "").strip()
+                    np_emergency_name = str(
+                        new_patient.get("emergency_contact_name", "")
+                        or "").strip()
+                    np_emergency_phone = str(
+                        new_patient.get("emergency_contact_phone", "")
+                        or "").strip()
                 else:
                     pid = _parse_int(data.get("patient_id"))
                     if pid is None:
@@ -3101,7 +3221,9 @@ class HospitalRequestHandler(SimpleHTTPRequestHandler):
                         hospital.add_patient(
                             pid, np_name, np_age, np_problem,
                             father_name=np_father, phone=np_phone,
-                            gender=np_gender)
+                            gender=np_gender, blood_group=np_blood,
+                            emergency_contact_name=np_emergency_name,
+                            emergency_contact_phone=np_emergency_phone)
                     pat = hospital.patients_map[pid]
                 else:
                     pat = hospital.patients_map.get(pid)

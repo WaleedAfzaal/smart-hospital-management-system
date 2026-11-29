@@ -40,6 +40,14 @@
   const errParam = urlParams.get("error");
   const isLogout = urlParams.get("logout");
 
+  // Step 20: a QR scan may have brought us here with a
+  // #patient-<id> hash — stash it so the dashboard can open that
+  // patient after login (the JS login appends the hash to its
+  // redirect; the native-form fallback relies on this stash).
+  if (/^#patient-\d+$/.test(window.location.hash || "")) {
+    try { sessionStorage.setItem("hms_pending_patient_hash", window.location.hash); } catch(e){}
+  }
+
   if (errParam) {
     document.getElementById("login-error").innerHTML =
       '<div class="msg msg-err">' + decodeURIComponent(errParam) + '</div>';
@@ -54,7 +62,7 @@
         credentials: "same-origin"
       }).then(r => r.json()).then(data => {
         if (data && data.ok) {
-          window.location.replace("/index.html?token=" + encodeURIComponent(existingToken));
+          window.location.replace("/index.html?token=" + encodeURIComponent(existingToken) + (window.location.hash || ""));
         }
       }).catch(() => {});
     }
@@ -96,7 +104,9 @@
         }
         submitBtn.textContent = "Opening Dashboard...";
         const targetUrl = data.token ? ("/index.html?token=" + encodeURIComponent(data.token)) : "/index.html";
-        window.location.replace(targetUrl);
+        // Step 20: carry a #patient-<id> hash (from a QR scan)
+        // through to the dashboard so it can open that patient.
+        window.location.replace(targetUrl + (window.location.hash || ""));
         return;
       } else {
         submitBtn.disabled = false;

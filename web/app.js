@@ -171,7 +171,15 @@ async function loadMe() {
     return true;
   }
   try { localStorage.removeItem("hms_token"); } catch(e){}
-  window.location.replace("/login.html?logout=1");
+  /* Step 20: a QR scan brought us here with a #patient-<id> hash —
+     carry it through the login page (and stash it in
+     sessionStorage as a fallback for the native-form login, whose
+     server redirect cannot carry a hash). */
+  const pendingHash = window.location.hash || "";
+  if (/^#patient-\d+$/.test(pendingHash)) {
+    try { sessionStorage.setItem("hms_pending_patient_hash", pendingHash); } catch(e){}
+  }
+  window.location.replace("/login.html?logout=1" + pendingHash);
   return false;
 }
 
@@ -538,6 +546,16 @@ function renderAddPatient(msg = "", ok = true) {
         <select name="gender">
           <option value="">—</option><option>Male</option><option>Female</option><option>Other</option>
         </select></div>
+      <div class="field-row">
+        <div class="field"><label>Blood Group (optional)</label>
+          <select name="blood_group">
+            <option value="">—</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>O+</option><option>O-</option>
+          </select></div>
+        <div class="field"><label>Emergency Contact Name (optional)</label>
+          <input type="text" name="emergency_contact_name" placeholder="e.g. Father, spouse"></div>
+      </div>
+      <div class="field"><label>Emergency Contact Phone (optional)</label>
+        <input type="text" name="emergency_contact_phone" placeholder="e.g. 0300-1234567"></div>
       <div class="btn-row">
         <button type="submit" class="btn btn-primary">Create Patient +</button>
         <button type="button" class="btn btn-ghost" onclick="openOp('dashboard')">Cancel</button>
@@ -551,6 +569,9 @@ function renderAddPatient(msg = "", ok = true) {
       age: Number(f.get("age")), problem: f.get("problem"),
       father_name: f.get("father_name"), phone: f.get("phone"),
       gender: f.get("gender"),
+      blood_group: f.get("blood_group"),
+      emergency_contact_name: f.get("emergency_contact_name"),
+      emergency_contact_phone: f.get("emergency_contact_phone"),
     });
     await loadState();
     if (res.ok) {
@@ -605,6 +626,7 @@ function patientCard(p) {
     <h3>${esc(p.name)} <span class="muted">#${p.id}</span>${p.discharged ? ` <span class="tag tag-discharge">Discharged</span>` : ""}</h3>
     <p>Age: <b>${p.age}</b> &nbsp;•&nbsp; Problem: <b>${esc(p.problem)}</b> &nbsp;•&nbsp; Visits: <b>${p.visits}</b></p>
     ${p.father_name || p.phone || p.gender ? `<p class="muted">${p.father_name ? `Father: <b>${esc(p.father_name)}</b> &nbsp;•&nbsp; ` : ""}${p.phone ? `Phone: <b>${esc(p.phone)}</b> &nbsp;•&nbsp; ` : ""}${p.gender ? `Gender: <b>${esc(p.gender)}</b>` : ""}</p>` : ""}
+    ${p.blood_group || p.emergency_contact_name || p.emergency_contact_phone ? `<p class="muted">${p.blood_group ? `Blood Group: <b>${esc(p.blood_group)}</b> &nbsp;•&nbsp; ` : ""}${p.emergency_contact_name ? `Emergency Contact: <b>${esc(p.emergency_contact_name)}${p.emergency_contact_phone ? ` (${esc(p.emergency_contact_phone)})` : ""}</b>` : (p.emergency_contact_phone ? `Emergency Contact: <b>${esc(p.emergency_contact_phone)}</b>` : "")}</p>` : ""}
     <p class="muted">Notes (${p.notes.length}):</p>
     ${p.notes.length
       ? `<ul class="q-list">${p.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>`
@@ -619,6 +641,7 @@ function patientCard(p) {
       <button type="button" class="btn btn-ghost" data-lab-patient="${p.id}">Lab Tests</button>
       <button type="button" class="btn btn-ghost" data-opd-patient="${p.id}">OPD / IPD</button>
       <button type="button" class="btn btn-ghost" data-records-patient="${p.id}">Medical Record</button>
+      <button type="button" class="btn btn-ghost" onclick="window.open('patient-card.html?id=${p.id}', '_blank')">Print QR Card</button>
     </div>
     <div data-discharge-slot="${p.id}"></div>
     <div data-edit-slot="${p.id}"></div>
@@ -656,6 +679,16 @@ function wirePatientCard(container, p) {
             <select name="gender">
               ${["", "Male", "Female", "Other"].map((g) => `<option value="${g}"${(p.gender || "") === g ? " selected" : ""}>${g || "—"}</option>`).join("")}
             </select></div>
+          <div class="field-row">
+            <div class="field"><label>Blood Group</label>
+              <select name="blood_group">
+                ${["", "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"].map((g) => `<option value="${g}"${(p.blood_group || "") === g ? " selected" : ""}>${g || "—"}</option>`).join("")}
+              </select></div>
+            <div class="field"><label>Emergency Contact Name</label>
+              <input type="text" name="emergency_contact_name" value="${esc(p.emergency_contact_name || "")}"></div>
+          </div>
+          <div class="field"><label>Emergency Contact Phone</label>
+            <input type="text" name="emergency_contact_phone" value="${esc(p.emergency_contact_phone || "")}"></div>
           <div class="btn-row">
             <button type="submit" class="btn btn-primary">Save Changes</button>
             <button type="button" class="btn btn-ghost" data-cancel-edit="${p.id}">Cancel</button>
@@ -668,6 +701,9 @@ function wirePatientCard(container, p) {
           name: f.get("name"), age: Number(f.get("age")), problem: f.get("problem"),
           father_name: f.get("father_name"), phone: f.get("phone"),
           gender: f.get("gender"),
+          blood_group: f.get("blood_group"),
+          emergency_contact_name: f.get("emergency_contact_name"),
+          emergency_contact_phone: f.get("emergency_contact_phone"),
         });
         await loadState();
         toast(res.ok ? res.message : errOf(res), !res.ok);
@@ -2135,6 +2171,52 @@ async function renderWards() {
   loadWards();
 }
 
+/* Step 20: read a patient ID out of whatever the scan box (or a QR
+   scan) gives us — the bare ID ("101"), the full QR payload
+   ("http://127.0.0.1:8000/patient/101"), a plain "/patient/101"
+   path, or the "#patient-101" hash. Anything else returns null. */
+function parsePatientCode(code) {
+  if (!code) return null;
+  const text = String(code).trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  const m = text.match(/\/patient\/(\d+)\/?(?:[?#].*)?$/)
+    || text.match(/#patient-(\d+)$/);
+  return m ? Number(m[1]) : null;
+}
+
+/* Step 20: after login, a "#patient-<id>" hash (from a QR scan that
+   landed on /patient/<id> and was redirected here) opens that
+   patient's record — through the normal Find Patient flow, so the
+   same permission rules apply (a Doctor only sees their own
+   patients; an unknown patient gets a plain message). The hash is
+   cleared afterwards so a refresh does not reopen it. */
+async function openPatientFromHash() {
+  let hash = window.location.hash || "";
+  /* Fallback: the native-form login drops the hash in its server
+     redirect, but loadMe stashed it in sessionStorage first. */
+  if (!/^#patient-\d+$/.test(hash)) {
+    try { hash = sessionStorage.getItem("hms_pending_patient_hash") || ""; } catch(e){}
+  }
+  const m = hash.match(/^#patient-(\d+)$/);
+  if (!m) return;
+  try { sessionStorage.removeItem("hms_pending_patient_hash"); } catch(e){}
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  const id = Number(m[1]);
+  const res = await api(`/api/patients/${id}`);
+  if (!res.ok) {
+    toast(errOf(res), true);
+    openOp("find-patient");
+    body.insertAdjacentHTML("afterbegin",
+      `<div class="msg msg-err">${esc(errOf(res))}</div>`);
+    return;
+  }
+  openOp("find-patient");
+  const slot = document.getElementById("find-result");
+  if (!slot) return;
+  slot.innerHTML = patientCard(res.patient);
+  wirePatientCard(slot, res.patient);
+}
+
 function renderFindPatient(msg = "", ok = true) {
   body.innerHTML = `
     ${msgHtml(msg, ok)}
@@ -2143,6 +2225,12 @@ function renderFindPatient(msg = "", ok = true) {
       <div class="field"><label>Patient ID</label>
         <input type="number" name="id" min="1" placeholder="e.g. 101" required></div>
       <div class="btn-row"><button type="submit" class="btn btn-primary">Find by ID</button></div>
+    </form>
+    <form id="f-scan" class="form-grid" style="margin-top:14px">
+      <div class="field"><label>Scan / Enter code</label>
+        <input type="text" name="code" placeholder="Scan the QR card, or paste its link, or type the patient ID" autocomplete="off"></div>
+      <div class="btn-row"><button type="submit" class="btn btn-primary">Open Patient</button></div>
+      <p class="muted">QR code scan karo ya uska link paste karo — barcode scanner bhi yahan type karke Enter karta hai.</p>
     </form>
     <form id="f-find-name" class="form-grid" style="margin-top:14px">
       <div class="field"><label>Search by Name</label>
@@ -2155,6 +2243,23 @@ function renderFindPatient(msg = "", ok = true) {
     const id = Number(new FormData(e.target).get("id"));
     const res = await api(`/api/patients/${id}`);
     const slot = document.getElementById("find-result");
+    if (!res.ok) {
+      slot.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
+      return;
+    }
+    slot.innerHTML = patientCard(res.patient);
+    wirePatientCard(slot, res.patient);
+  });
+  document.getElementById("f-scan").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const code = String(new FormData(e.target).get("code") || "").trim();
+    const slot = document.getElementById("find-result");
+    const id = parsePatientCode(code);
+    if (id === null) {
+      slot.innerHTML = `<div class="msg msg-err">Is code se patient nahi mila — QR code scan karo, card ka link paste karo, ya patient ID likho.</div>`;
+      return;
+    }
+    const res = await api(`/api/patients/${id}`);
     if (!res.ok) {
       slot.innerHTML = `<div class="msg msg-err">${esc(errOf(res))}</div>`;
       return;
@@ -2704,6 +2809,18 @@ function renderBook(msg = "", ok = true) {
               <option value="">—</option><option>Male</option><option>Female</option><option>Other</option>
             </select></div>
         </div>
+        <div class="field-row">
+          <div class="field"><label>Blood Group</label>
+            <select id="bk-np-blood">
+              <option value="">—</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option><option>AB+</option><option>AB-</option><option>O+</option><option>O-</option>
+            </select></div>
+          <div class="field"><label>Emergency Contact Name</label>
+            <input type="text" id="bk-np-emg-name" placeholder="e.g. Father, spouse"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label>Emergency Contact Phone</label>
+            <input type="text" id="bk-np-emg-phone" placeholder="e.g. 0300-1234567"></div>
+        </div>
         <p class="muted">Patient ID auto-assign ho jayega (naya ID number khud ban jayega).</p>
       </div>
 
@@ -2907,6 +3024,9 @@ function renderBook(msg = "", ok = true) {
         father_name: document.getElementById("bk-np-father").value.trim(),
         phone: document.getElementById("bk-np-phone").value.trim(),
         gender: document.getElementById("bk-np-gender").value,
+        blood_group: document.getElementById("bk-np-blood").value,
+        emergency_contact_name: document.getElementById("bk-np-emg-name").value.trim(),
+        emergency_contact_phone: document.getElementById("bk-np-emg-phone").value.trim(),
       };
     } else if (bookPatient) {
       payload.patient_id = bookPatient.id;
@@ -4424,6 +4544,8 @@ async function renderAppointmentDetail(ref, editMode) {
         <div><b>Father Name</b></div><div>${esc(p.father_name || "—")}</div>
         <div><b>Phone</b></div><div>${esc(p.phone || "—")}</div>
         <div><b>Gender</b></div><div>${esc(p.gender || "—")}</div>
+        <div><b>Blood Group</b></div><div>${esc(p.blood_group || "—")}</div>
+        <div><b>Emergency Contact</b></div><div>${p.emergency_contact_name ? `${esc(p.emergency_contact_name)}${p.emergency_contact_phone ? ` — ${esc(p.emergency_contact_phone)}` : ""}` : "—"}</div>
         <div><b>Doctor</b></div><div>${esc(d.name || a.doctor_name)} (${esc(d.spec || a.department)}) — Fee Rs ${d.fee ?? a.fee}</div>
         <div><b>When</b></div><div>${esc(when)}</div>
         <div><b>Type</b></div><div>${esc(a.appt_type || "General")}${a.emergency ? ' <span class="tag tag-emg">EMERGENCY</span>' : ""}</div>
@@ -4607,5 +4729,10 @@ setInterval(updateClockChips, 30000);
 
 loadMe().then((ok) => {
   if (!ok) return; // loadMe already sent us to the login page.
-  loadState().then(() => showDashboard());
+  loadState().then(() => {
+    showDashboard();
+    /* Step 20: a #patient-<id> hash (from a QR scan) opens that
+       patient's record after login. */
+    openPatientFromHash();
+  });
 });

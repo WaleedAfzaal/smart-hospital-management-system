@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patient Card — City Care Hospital</title>
+<style>
+  /* Step 20: the printable QR Patient Card. Standalone page — no
+     dashboard code, no dependencies. It loads the card from
+     GET /api/patients/<id>/qr-card (login needed — the same
+     browser that opened it from the dashboard is already logged
+     in) and shows: hospital name, patient name + ID, age/gender,
+     blood group, emergency contact, a big QR code, and the patient
+     ID printed under the QR. The QR payload is
+     {origin}/patient/<id> — scanning it opens the patient's
+     record after login. No medical data is in the QR. */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: Arial, Helvetica, sans-serif;
+    background: #e5e7eb; color: #111827;
+    padding: 24px 12px;
+  }
+  .card {
+    width: 420px; max-width: 96vw;
+    margin: 0 auto; background: #fff;
+    border: 2px solid #1e3a8a; border-radius: 14px;
+    padding: 20px 22px 16px; text-align: center;
+  }
+  .card h1 { font-size: 24px; color: #1e3a8a; letter-spacing: 1px; }
+  .card .sub { font-size: 14px; color: #6b7280; margin-top: 2px; }
+  .card h2 { font-size: 26px; margin-top: 14px; }
+  .card .pid { font-size: 16px; color: #374151; margin-top: 2px; }
+  .details { text-align: left; margin-top: 14px; font-size: 16px; line-height: 1.7; }
+  .details b { display: inline-block; min-width: 150px; color: #374151; }
+  .qr { margin-top: 16px; }
+  .qr svg { width: 260px; height: 260px; max-width: 80vw; }
+  .qr-id { font-size: 20px; font-weight: bold; letter-spacing: 2px; margin-top: 6px; }
+  .qr-url { font-size: 12px; color: #6b7280; margin-top: 4px; word-break: break-all; }
+  .foot { font-size: 13px; color: #6b7280; margin-top: 12px; }
+  #error {
+    display: none; width: 420px; max-width: 96vw; margin: 20px auto;
+    text-align: center; font-size: 18px; color: #991b1b;
+    background: #fef2f2; border: 2px solid #fca5a5;
+    border-radius: 10px; padding: 16px;
+  }
+  #error a { color: #1e3a8a; }
+  .actions { text-align: center; margin-top: 18px; }
+  .actions button {
+    font-size: 18px; padding: 10px 22px; border-radius: 10px;
+    border: 2px solid #1e3a8a; background: #1e3a8a; color: #fff;
+    cursor: pointer;
+  }
+  @media print {
+    body { background: #fff; padding: 0; }
+    .actions { display: none; }
+    .card { border-width: 2px; }
+  }
+</style>
+</head>
+<body>
+<div class="card" id="card" style="display:none">
+  <h1>City Care Hospital</h1>
+  <div class="sub">Patient Card / Mareez Card</div>
+  <h2 id="p-name"></h2>
+  <div class="pid">Patient ID: <span id="p-id"></span></div>
+  <div class="details">
+    <div><b>Age</b> <span id="p-age"></span></div>
+    <div><b>Gender</b> <span id="p-gender"></span></div>
+    <div><b>Blood Group</b> <span id="p-blood"></span></div>
+    <div><b>Emergency Contact</b> <span id="p-emg"></span></div>
+  </div>
+  <div class="qr" id="p-qr"></div>
+  <div class="qr-id">ID: <span id="p-id2"></span></div>
+  <div class="qr-url" id="p-url"></div>
+  <div class="foot">Scan this QR code to open the patient's record.<br>QR scan karke mareez ka record kholo.</div>
+</div>
+<div id="error"></div>
+<div class="actions"><button type="button" onclick="window.print()">Print Card</button></div>
+<script>
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+    });
+  }
+  function showError(html) {
+    var el = document.getElementById("error");
+    el.innerHTML = html;
+    el.style.display = "block";
+    document.getElementById("card").style.display = "none";
+  }
+  async function load() {
+    var params = new URLSearchParams(window.location.search);
+    var id = params.get("id");
+    if (!id || !/^\d+$/.test(id)) {
+      showError("Patient ID nahi mili — card ko dashboard se 'Print QR Card' button se kholo.");
+      return;
+    }
+    try {
+      var res = await fetch("/api/patients/" + encodeURIComponent(id) + "/qr-card");
+      var data = await res.json();
+      if (!res.ok) {
+        if (res.status === 401) {
+          showError('Pehle login karo — <a href="login.html">login page</a> se login karke dobara "Print QR Card" kholo.');
+        } else {
+          showError(esc(data.error || "Patient nahi mila."));
+        }
+        return;
+      }
+      var c = data.card;
+      document.getElementById("p-name").textContent = c.name;
+      document.getElementById("p-id").textContent = c.id;
+      document.getElementById("p-id2").textContent = c.id;
+      document.getElementById("p-age").textContent = c.age;
+      document.getElementById("p-gender").textContent = c.gender || "—";
+      document.getElementById("p-blood").textContent = c.blood_group || "—";
+      document.getElementById("p-emg").textContent =
+        c.emergency_contact_name
+          ? c.emergency_contact_name + (c.emergency_contact_phone ? " — " + c.emergency_contact_phone : "")
+          : (c.emergency_contact_phone || "—");
+      document.getElementById("p-qr").innerHTML = data.qr_svg;
+      document.getElementById("p-url").textContent = data.payload;
+      document.getElementById("card").style.display = "block";
+    } catch (e) {
+      showError("Server se connect nahi ho raha — terminal mein 'python server.py' chalao, phir page refresh karo.");
+    }
+  }
+  load();
+</script>
+</body>
+</html>

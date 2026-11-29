@@ -522,6 +522,49 @@ token frees the doctor for the next call.
   (a Doctor only gets buttons for their own queue) plus an "Open
   TV Screen" button, refreshing itself every 5 seconds while open.
 
+## QR Patient Card
+
+Every patient gets a printable card — hospital name, patient
+name + ID, age/gender, blood group, emergency contact, and a QR
+code. Scanning the QR code opens that patient's record in the
+system (after login). The QR payload carries NO medical data —
+only the patient ID and the server address, e.g.
+`http://127.0.0.1:8000/patient/101`.
+
+- **QR code:** a real QR Code encoder (`qr_code.py`, pure Python
+  standard library — byte mode, error-correction level M,
+  versions 1–10, Reed-Solomon error correction, proper mask
+  selection). No external QR library, no CDN, works offline.
+  The tests include a decoder that proves the encoded data
+  reads back to the exact payload.
+- **Patient fields:** Blood Group (A+, A-, B+, B-, AB+, AB-, O+,
+  O-, or blank), Emergency Contact Name and Emergency Contact
+  Phone — all optional, on registration and edit (CLI and
+  dashboard). Old patients load with blanks, shown as "—" on
+  the card. A bad blood group is refused with a plain message.
+- **Print:** the patient card has a **Print QR Card** button
+  opening a clean print view (`patient-card.html?id=<id>`) —
+  hospital name, patient name + ID, age/gender, blood group,
+  emergency contact, big QR code, patient ID printed under the
+  QR, and a Print button.
+- **Scan:** scanning a card goes to `/patient/<id>`, which
+  redirects to the dashboard and opens that patient's record
+  after login (a Doctor only sees their own patients; an
+  unknown patient gets a plain message). The **Find Patient**
+  view also has a **Scan / Enter code** box — scan the QR, paste
+  its link, or type the patient ID, and the patient opens (a
+  barcode scanner types the code followed by Enter, which the
+  box handles).
+- **CLI:** menu **34. QR Patient Card** — pick a patient, see
+  their card details + QR payload, and write a printable card
+  HTML file (`patient-card-<id>.html`) into the current
+  directory to open in a browser and print (QR embedded as
+  inline SVG, no external files).
+- **API:** `GET /api/patients/<id>/qr-card` returns the card
+  data + payload + QR SVG (Admin/Receptionist any patient, a
+  Doctor only their own patients; 401 without login, 403
+  disallowed, 404 unknown patient).
+
 ## Quick Start
 
 1. Clone the repository:
@@ -565,12 +608,15 @@ python hospital.py
 ├── database.py               # SQLite persistence — save/load whole state to hospital.db
 ├── discharge.py              # Discharge + prescriptions — discharges, prescriptions & items tables
 ├── pdf_export.py             # Pure-Python PDF generator (stdlib only) for the appointments table
+├── qr_code.py                # Pure-Python QR Code encoder (stdlib only) for the patient card
 ├── status_history.py         # Append-only appointment status history table
 ├── hospital.db               # Local database file (auto-created, gitignored, never committed)
 ├── server.py                 # ThreadingHTTPServer, static file serving, and JSON REST API
 ├── web/
 │   ├── index.html           # Single-page dashboard (all operations on one page)
 │   ├── login.html           # Login page (shown when not logged in)
+│   ├── display.html         # OPD waiting-room TV screen (public, no login)
+│   ├── patient-card.html    # Printable QR Patient Card (login needed)
 │   ├── styles.css           # Dashboard styling (light + dark mode)
 │   └── app.js               # Frontend state, API calls, and DOM updates
 ├── docs/
