@@ -19,8 +19,8 @@
     padding: 18px 26px 12px;
   }
   header { text-align: center; border-bottom: 3px solid #2563eb; padding-bottom: 12px; }
-  header h1 { font-size: 44px; letter-spacing: 1px; color: #ffffff; }
-  header p { font-size: 22px; color: #93c5fd; margin-top: 4px; }
+  header h1 { font-size: clamp(28px, 5vw, 44px); letter-spacing: 1px; color: #ffffff; }
+  header p { font-size: clamp(17px, 2.4vw, 22px); color: #93c5fd; margin-top: 4px; }
   #clock { font-size: 20px; color: #cbd5e1; margin-top: 6px; }
   #boards {
     display: grid;
@@ -33,6 +33,7 @@
     border: 2px solid #1e3a5f;
     border-radius: 14px;
     padding: 18px 20px 14px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
   }
   .panel h2 { font-size: 28px; color: #bfdbfe; }
   .panel .dept { font-size: 19px; color: #94a3b8; margin-top: 2px; }
@@ -40,8 +41,8 @@
     font-size: 18px; letter-spacing: 2px; color: #fbbf24;
     margin-top: 16px; text-transform: uppercase;
   }
-  .now-token { font-size: 96px; font-weight: bold; line-height: 1.05; color: #4ade80; }
-  .now-name { font-size: 30px; color: #e2e8f0; margin-top: 2px; }
+  .now-token { font-size: clamp(64px, 12vw, 96px); font-weight: bold; line-height: 1.05; color: #4ade80; }
+  .now-name { font-size: clamp(22px, 3.5vw, 30px); color: #e2e8f0; margin-top: 2px; }
   .now-none { font-size: 34px; color: #64748b; margin-top: 10px; }
   .next-label {
     font-size: 17px; letter-spacing: 2px; color: #93c5fd;
